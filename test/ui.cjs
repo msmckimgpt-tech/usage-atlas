@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 const {chromium, browserOptions} = require('./browser.cjs');
+const moveToSvgPoint = require('./precision-pointer.cjs');
 const {series, project, hash} = require('../src/core.cjs');
 const dir = path.resolve(__dirname, '..');
 const read = file => fs.readFileSync(path.join(dir, 'media', file), 'utf8');
@@ -32,6 +33,26 @@ const doc = `<!doctype html><html lang="ko"><head><meta charset="utf-8"><style>$
     await page.setContent(doc);
     await page.evaluate(data => (window.uiModel=data,window.dispatchEvent(new MessageEvent('message', {data}))), fixture());
     await page.waitForSelector('[data-series]');
+    const previewResult = await page.evaluate(() => {
+      const base = window.uiModel.data.codex.last, stamp = base.time + 1;
+      const row = {...base, time:stamp, windows:{...base.windows, week:{...base.windows.week, used:42}}};
+      const emit = (sequence, rows, errors = {}) => window.dispatchEvent(new MessageEvent('message', {
+        data:{type:'observationPreview', sequence, rows, errors}
+      }));
+      const cell = document.querySelector('[data-legend-cell="codex-week"]'), committed = cell.textContent;
+      const path = document.querySelector('path[data-series="codex-week"]'), shape = path.getAttribute('d');
+      emit(2, [row]);
+      emit(1, []);
+      const provisional = cell.textContent.startsWith('42%') && document.getElementById('ua-codex-status').textContent.includes('저장 중')
+        && document.querySelector('#ua-chart [data-provider="codex"][data-window="week"][data-observation-time]')?.dataset.observationTime === String(stamp);
+      const distinct = path.isConnected && path.getAttribute('d') === shape;
+      emit(3, [], {codex:'저장 재시도 대기'});
+      const rollback = !document.querySelector('[data-observations]') && cell.textContent === committed
+        && document.getElementById('ua-codex-status').textContent.includes('저장 재시도 대기');
+      emit(4, []);
+      return {provisional, distinct, rollback};
+    });
+    assert.deepEqual(previewResult, {provisional:true, distinct:true, rollback:true});
     const referenceFixture = fixture();
     for (const p of referenceFixture.data.codex.windows.week) p.mult = 1;
     await page.evaluate(data => (window.uiModel=data,window.dispatchEvent(new MessageEvent('message', {data}))), referenceFixture);
@@ -253,7 +274,7 @@ const doc = `<!doctype html><html lang="ko"><head><meta charset="utf-8"><style>$
     assert.equal(await page.locator('[data-interpolated]').count(),4,'missing credit components are interpolated instead of switching to raw quota values');
     await page.locator('#ua-credit-mode').selectOption('money');await page.evaluate(data=>(window.uiModel=data,window.dispatchEvent(new MessageEvent('message',{data}))),gapData);await page.waitForTimeout(40);
     const bridgePoint=await page.locator('[data-interpolated="codex-five"]').evaluate(n=>{const p=n.getPointAtLength(n.getTotalLength()/2),m=n.getScreenCTM();return{x:p.x*m.a+p.y*m.c+m.e,y:p.x*m.b+p.y*m.d+m.f};});
-    await page.mouse.move(bridgePoint.x,bridgePoint.y);await page.waitForTimeout(30);
+    await moveToSvgPoint(page, bridgePoint);await page.waitForTimeout(30);
     assert.ok((await compactTooltip()).includes('Codex / 5시간 / ≈35%'));
     assert.equal(await page.locator('[data-interpolated="codex-five"]').evaluate(node => node.classList.contains('ua-highlight-trace')), true);
     assert.equal(await page.evaluate(()=>JSON.stringify(window.uiModel.data)),originalGaps,'visual interpolation does not write inferred observations');
@@ -315,7 +336,10 @@ const doc = `<!doctype html><html lang="ko"><head><meta charset="utf-8"><style>$
     await page.locator('#ua-mode').selectOption('usage');await page.waitForTimeout(40);
     await page.screenshot({path:path.join(dir,'screenshots','cycle-ends-light.png')});
     await setPreference('colorMode','dark');await page.screenshot({path:path.join(dir,'screenshots','cycle-ends-dark.png')});await setPreference('colorMode','system');
-    await page.locator('#ua-claude').click();await page.waitForTimeout(40);assert.equal(await page.locator('[data-cycle-end^="claude-"]').count(),0);await page.locator('#ua-claude').click();
+    await page.locator('#ua-claude').click();
+    await page.waitForSelector('[data-cycle-end^="claude-"]', {state: 'detached'});
+    assert.equal(await page.locator('[data-cycle-end^="claude-"]').count(),0);
+    await page.locator('#ua-claude').click();
     const noCycle={...fixture(),data:project(cycleRows.filter(r=>r.time===now))};
     await page.evaluate(data=>(window.uiModel=data,window.dispatchEvent(new MessageEvent('message',{data}))),noCycle);await page.waitForTimeout(40);
     assert.equal(await page.locator('[data-cycle-end]').count(),0,'active latest endpoints are not completed cycles');
@@ -348,6 +372,26 @@ const doc = `<!doctype html><html lang="ko"><head><meta charset="utf-8"><style>$
     await page.mouse.move(eventLine.x,eventLine.y+eventLine.height*.6);await page.waitForTimeout(20);
     assert.equal(await page.locator('#ua-tooltip').getAttribute('data-detail'),'event');
     assert.match(await page.locator('#ua-tooltip').textContent(),/100% → 1%/);
+    const grouped = structuredClone(resetData);
+    const [rangeStart,rangeEnd] = await page.locator('#ua-chart').evaluate(el => [Number(el.dataset.domainStart),Number(el.dataset.domainEnd)]);
+    const event = grouped.data.codex.events.find(row => row.kind === 'early-reset');
+    grouped.data.codex.events = [.25,.75].map((part,i) => ({...event,time:Math.round(rangeStart+(rangeEnd-rangeStart)*part),before:80+i}));
+    grouped.data.claude.events = [];
+    await page.evaluate(data => window.dispatchEvent(new MessageEvent('message',{data})),grouped);
+    await page.waitForFunction(() => document.querySelectorAll('[data-event="codex-week"]').length===2);
+    const guidePoints = await page.locator('[data-event-line="codex-week"]').evaluate(node => [.25,.75].map(part => {
+      const p=node.getPointAtLength(node.getTotalLength()*part).matrixTransform(node.getScreenCTM());
+      return {x:p.x,y:p.y};
+    }));
+    for (let i=0;i<guidePoints.length;i++) {
+      const {x,y}=guidePoints[i]; await page.mouse.move(x,y);
+      await page.waitForFunction(before => document.querySelector('#ua-tooltip').dataset.detail==='event' &&
+        document.querySelector('#ua-tooltip').textContent.includes(before+'%'),80+i);
+    }
+    await page.mouse.move((guidePoints[0].x+guidePoints[1].x)/2,guidePoints[0].y);
+    await page.waitForFunction(() => document.querySelector('#ua-tooltip').dataset.detail!=='event');
+    await page.evaluate(data => window.dispatchEvent(new MessageEvent('message',{data})),resetData);
+    await page.waitForFunction(() => document.querySelectorAll('[data-event="codex-week"]').length===1);
     await page.locator('#ua-mode').selectOption('total');await page.waitForTimeout(30);
     assert.equal(await page.locator('[data-series="codex-week"]').last().evaluate(n=>n.__data__.at(-1).y),13);
     await hoverTrace('codex-week',.7);
@@ -468,6 +512,15 @@ const doc = `<!doctype html><html lang="ko"><head><meta charset="utf-8"><style>$
     await page.locator('#ua-navigator').dblclick(); await page.waitForTimeout(30); await checkDefault();
     report.wheel = 'PASS: native Ctrl/Shift wheel, mouse anchor, plain wheel, zoom limits, pan bounds, delta units, horizontal input, burst, narrow view, navigator synchronization';
     const painted = () => page.evaluate(() => new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    await page.evaluate(() => document.addEventListener('pointerdown', event => {
+      window.testGesture = {pointerId: event.pointerId, buttons: event.buttons};
+    }, true));
+    const moveCapturedPoint = (selector, x, y) => page.locator(selector).evaluate((target, {x, y}) => {
+      const gesture = window.testGesture;
+      if (!target.hasPointerCapture(gesture.pointerId)) throw new Error('Drag lost native pointer capture');
+      target.dispatchEvent(new PointerEvent('pointermove', {...gesture, pointerType: 'mouse', isPrimary: true,
+        clientX: x, clientY: y, bubbles: true, cancelable: true}));
+    }, {x, y});
     await page.evaluate(()=>document.getElementById('ua-chart').addEventListener('pointerdown',e=>{if(e.button===1){window.middlePointer=e.pointerId;window.middlePrevented=e.defaultPrevented;}}));
     const middleStart = async () => {
       const box = await page.locator('[data-chart-hit]').boundingBox(), point={x:box.x+box.width/2,y:box.y+box.height/2,width:box.width};
@@ -493,7 +546,7 @@ const doc = `<!doctype html><html lang="ko"><head><meta charset="utf-8"><style>$
     await page.locator('#ua-chart').evaluate(n=>n.dispatchEvent(new PointerEvent('pointercancel',{pointerId:window.middlePointer,bubbles:true})));await page.mouse.up({button:'middle'});await painted();assert.deepEqual(await range(),panFull,'cancelled pan restores its initial range');
     const lostPoint=await middleStart();await page.mouse.move(lostPoint.x+50,lostPoint.y);await painted();const lostRange=await range();
     await page.locator('#ua-chart').evaluate(n=>n.releasePointerCapture(window.middlePointer));await painted();await page.mouse.up({button:'middle'});await painted();assert.deepEqual(await range(),lostRange);assert.equal(await page.locator('#ua-chart').getAttribute('data-pan'),null);
-    for(const offset of [100000,-100000]){const edge=await middleStart();await page.mouse.move(edge.x+offset,edge.y);await page.mouse.up({button:'middle'});await painted();const r=await range();assert.equal(offset>0?r[0]:r[1],offset>0?long.firstObserved:now+week);await checkThumb();}
+    for(const offset of [100000,-100000]){const edge=await middleStart();await moveCapturedPoint('#ua-chart', edge.x + offset, edge.y);await page.mouse.up({button:'middle'});await painted();const r=await range();assert.equal(offset>0?r[0]:r[1],offset>0?long.firstObserved:now+week);await checkThumb();}
     await page.locator('#ua-navigator').dblclick();await painted();
     await page.setViewportSize({width:360,height:900});await painted();const narrowBefore=await range(), narrowPan=await middleStart();await page.mouse.move(narrowPan.x+25,narrowPan.y);await page.mouse.up({button:'middle'});await painted();await checkThumb();assert.ok(Math.abs((await range())[0]-(narrowBefore[0]-25/narrowPan.width*(narrowBefore[1]-narrowBefore[0])))<2);
     await page.setViewportSize({width:1440,height:900});await painted();await page.locator('#ua-navigator').dblclick();await painted();await checkDefault();
@@ -510,19 +563,21 @@ const doc = `<!doctype html><html lang="ko"><head><meta charset="utf-8"><style>$
     const pinchBefore=await range(), pinchSaves=await page.evaluate(()=>window.saves), pinch=await pinchStart();
     assert.deepEqual(await range(),pinchBefore,'right down does not jump to a new zoom level');
     assert.equal(await page.evaluate(()=>window.rightPrevented),true);
-    await page.mouse.move(pinch.center.x+pinch.radius*1.6,pinch.center.y);await painted();await checkThumb();
+    await moveCapturedPoint('#ua-chart', pinch.center.x+pinch.radius*1.6, pinch.center.y);await painted();await checkThumb();
     const pinchedIn=await range();assert.ok(pinchedIn[1]-pinchedIn[0]<pinchBefore[1]-pinchBefore[0]);
     assert.ok(Math.abs((pinchedIn[0]+pinchedIn[1])/2-(pinchBefore[0]+pinchBefore[1])/2)<2,'zoom remains anchored to chart center');
     assert.equal(await page.locator('#ua-chart').getAttribute('data-zoom'),'in');assert.equal(await page.locator('#ua-tooltip').isVisible(),false);
     await burst({ctrlKey:true,deltaY:-100},1);assert.deepEqual(await range(),pinchedIn,'wheel zoom does not compete with an active pointer gesture');
     await page.evaluate(()=>window.dispatchEvent(new MessageEvent('message',{data:window.uiModel})));await painted();
-    await page.mouse.move(pinch.center.x-pinch.radius*1.6,pinch.center.y);await painted();const sameRadius=await range();
+    await moveCapturedPoint('#ua-chart', pinch.center.x-pinch.radius*1.6, pinch.center.y);await painted();const sameRadius=await range();
     const pointerTolerance=(pinchedIn[1]-pinchedIn[0])*1e-6;
     assert.ok(Math.abs(sameRadius[0]-pinchedIn[0])<pointerTolerance&&Math.abs(sameRadius[1]-pinchedIn[1])<pointerTolerance,'equal radius preserves zoom within native pointer coordinate precision');
     await page.mouse.move(pinch.center.x+pinch.radius*.5,pinch.center.y);await painted();assert.ok((await range())[1]-(await range())[0]>pinchBefore[1]-pinchBefore[0]);assert.equal(await page.locator('#ua-chart').getAttribute('data-zoom'),'out');
-    await page.mouse.move(pinch.center.x,pinch.center.y);await painted();const pinchedOut=await range();assert.ok(Math.abs(pinchedOut[0]-long.firstObserved)<2&&Math.abs(pinchedOut[1]-(now+week))<2,'moving to center reaches the available full period');
+    await moveCapturedPoint('#ua-chart', pinch.center.x, pinch.center.y);await painted();const pinchedOut=await range();assert.ok(Math.abs(pinchedOut[0]-long.firstObserved)<2&&Math.abs(pinchedOut[1]-(now+week))<2,'moving to center reaches the available full period');
+    await moveCapturedPoint('#ua-chart', Math.round(pinch.center.x), Math.round(pinch.center.y)); await painted();
+    assert.deepEqual(await range(), pinchedOut, 'nearest whole CSS pixel also reaches the full period');
     await page.mouse.move(pinch.center.x+pinch.radius,pinch.center.y);await painted();const pinchReturned=await range();assert.ok(Math.abs(pinchReturned[0]-pinchBefore[0])<2&&Math.abs(pinchReturned[1]-pinchBefore[1])<2,'return to start radius restores initial zoom without drift');
-    await page.mouse.move(pinch.center.x+100000,pinch.center.y);await painted();assert.equal((await range())[1]-(await range())[0],60000);
+    await moveCapturedPoint('#ua-chart', pinch.center.x+100000, pinch.center.y);await painted();assert.equal((await range())[1]-(await range())[0],60000);
     assert.equal(await page.evaluate(()=>window.saves),pinchSaves,'pinching does not persist state per pointer event');
     await page.mouse.up({button:'right'});await page.keyboard.press('Escape');await painted();assert.equal(await page.locator('#ua-chart').getAttribute('data-zoom'),null);assert.equal(await page.evaluate(()=>window.saves),pinchSaves+1);await checkThumb();
     assert.equal(await page.locator('#ua-chart').evaluate(n=>n.dispatchEvent(new MouseEvent('contextmenu',{button:2,bubbles:true,cancelable:true}))),false);
@@ -539,7 +594,10 @@ const doc = `<!doctype html><html lang="ko"><head><meta charset="utf-8"><style>$
     report.rightPinch='PASS: native right drag radial pinch, no initial jump, center anchor, outward/inward/opposite/vertical movement, full and minimum extents, no drift, redraw/data update capture, single persistence, cancel/lost capture, context menu suppression and narrow viewport';
     const drag = async (selector, offset) => {
       const box = await page.locator(selector).boundingBox(); const x = box.x + box.width / 2, y = box.y + box.height / 2;
-      await page.mouse.move(x, y); await page.mouse.down(); await page.mouse.move(x + offset, y, {steps: 6}); await page.mouse.up(); await page.waitForTimeout(40); await checkThumb();
+      await page.mouse.move(x, y); await page.mouse.down();
+      if (x + offset < 0 || x + offset >= page.viewportSize().width) await moveCapturedPoint('#ua-navigator', x + offset, y);
+      else await page.mouse.move(x + offset, y, {steps: 6});
+      await page.mouse.up(); await page.waitForTimeout(40); await checkThumb();
     };
     const initial = await range();
     await drag('#ua-nav-pan', -180); const moved = await range();

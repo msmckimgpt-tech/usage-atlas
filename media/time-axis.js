@@ -15,8 +15,9 @@
     if (!Number.isFinite(span) || span <= 0 || width <= 0) return {dates: [], hours: [], dayTicks: [], hourTicks: []};
     const x = time => (time - start) / span * width, days = [], dayTicks = [], hourTicks = [];
     // 달력 날짜를 증가시켜 서머타임에도 일 경계를 유지한다.
-    for (let date = midnight(start); +date < end; date = nextDay(date)) {
-      const next = nextDay(date), a = Math.max(start, +date), b = Math.min(end, +next);
+    for (let date = midnight(start), next; +date < end; date = next) {
+      next = nextDay(date);
+      const a = Math.max(start, +date), b = Math.min(end, +next);
       if (x(b) - x(a) >= 1) days.push({date, key: key(date), time: +date, x: x(a), context: +date < start});
       if (+date >= start && (!dayTicks.length || x(+date) - dayTicks.at(-1) >= 2)) dayTicks.push(x(+date));
     }
@@ -32,7 +33,7 @@
         if (date.getHours() !== 0 || date.getMinutes() !== 0) hourTicks.push(x(time));
       }
     }
-    const overlaps = (a, b) => a.left < b.right + 8 && a.right + 8 > b.left;
+    const alignments = {start:['start','end','middle'], middle:['middle','end','start']};
     const choose = (candidates, extraRow = false) => {
       const selected = [];
       for (const candidate of candidates.sort((a, b) => b.priority - a.priority || a.x - b.x)) {
@@ -40,11 +41,13 @@
         for (let row = 0; row <= (extraRow && candidate.priority >= 3 ? 1 : 0) && !placed; row++) {
           for (const text of candidate.texts) {
             const size = measure(text);
-            for (const anchor of new Set(candidate.context ? ['start'] : [candidate.anchor, 'end', 'start', 'middle'])) {
+            for (const anchor of candidate.context ? ['start'] : alignments[candidate.anchor]) {
               const left = candidate.x - (anchor === 'end' ? size : anchor === 'middle' ? size / 2 : 0);
-              const item = {...candidate, text, anchor, left, right: left + size, row};
+              const right = left + size;
               // 눈금의 x는 이동시키지 않고 글자의 정렬 방향만 바꾼다.
-              if (left >= 0 && item.right <= width && !selected.some(other => other.row === row && overlaps(other, item))) {placed = item; break;}
+              if (left >= 0 && right <= width && !selected.some(other => other.row === row && other.left < right + 8 && other.right + 8 > left)) {
+                placed = {...candidate,text,anchor,left,right,row}; break;
+              }
             }
             if (placed) break;
           }

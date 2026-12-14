@@ -67,3 +67,26 @@ test('archived samples supplement only the period before raw records and respect
   const a = forecast.estimate(p, 'week', {archiveCells: archive}), b = forecast.estimate(p, 'week', {archiveCells: archive, patternDays: 0});
   assert.equal(b.pattern, undefined); assert.equal(JSON.stringify(p), original); assert.ok(a.state);
 });
+
+test('removing a previously loaded pattern file invalidates its archived cells', () => temporary(async dir => {
+  const book = new PatternBook(dir); book.configure([], 90); book.update('claude', records, data(records).windows);
+  await book.save(); assert.ok(book.scopes.size);
+  const revision = book.revision; await fs.unlink(book.file); await book.load();
+  assert.equal(book.scopes.size, 0); assert.ok(book.revision > revision);
+}));
+test('changing the first observation across a quarter boundary preserves exactly the sealed cells', () => {
+  const period = 900000, base = Math.floor(Date.now() / period) * period - 20 * period;
+  const prefix = Array.from({length:300}, (_, i) => ({...records[0], time:base + i * 60000,
+    windows:{...records[0].windows, week:{used:15 + (i % 90) / 2, reset:base + 604800000}}}));
+  function newBook() {const book = new PatternBook('unused'); book.configure([],90); return book;}
+  const book = newBook();
+  for (const offset of [-1000, 1000, 30000, 0]) {
+    const source = prefix.concat({...prefix.at(-1), time:base + 20 * period + offset,
+      windows:{...prefix.at(-1).windows, week:{...prefix.at(-1).windows.week, used:85}}});
+    const windows = data(source).windows;
+    // Unlike live projection, the public project() result can be sampled; keep fixtures below its threshold.
+    book.update('claude',source,windows);
+    const fresh = newBook(); fresh.update('claude',source,windows);
+    assert.deepEqual(book.scopes,fresh.scopes);
+  }
+});

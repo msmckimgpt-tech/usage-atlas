@@ -118,3 +118,13 @@ test('archived Codex debit mode defaults to estimated Standard only with a match
   const detail = await archive.details({provider: 'codex', account: row.account, from: now - day, to: now + 1, time: now});
   assert.equal(detail.totalCount, source.length); assert.equal(detail.truncated, false); assert.deepEqual(detail.records, source);
 });
+
+test('an oversized legacy line remains archived when the hot file is compacted', async t => {
+  const {dir, archive, resources} = await fixture(t);
+  const old = {...records()[0], time:now - 30 * day};
+  await fs.writeFile(path.join(dir,'history.jsonl'), JSON.stringify({...old, unused:'x'.repeat(18000)}) + '\n');
+  const store = new Store(dir,7,{archive:true}); resources.push(store.archive);
+  await store.append([]);
+  assert.equal((await store.read()).length, 0);
+  assert.equal((await archive.query({from:now - 40 * day, capacities:[], conversion:null})).count, 1);
+});

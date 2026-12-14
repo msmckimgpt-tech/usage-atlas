@@ -2,7 +2,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const {sanitize} = require('./core.cjs');
+const {sanitize, syncDirectory} = require('./core.cjs');
 class ObservationQueue {
   constructor(dir, {maxItems = 4096, maxBytes = 8 * 1024 * 1024} = {}) {
     this.dir = dir; this.file = path.join(dir, 'pending-observations.jsonl'); this.maxItems = maxItems; this.maxBytes = maxBytes;
@@ -40,12 +40,15 @@ class ObservationQueue {
     await this.load();
     const values = [...this.pending, ...this.memory];
     if (!values.length && !this.damaged) {this.issue = ''; return await store.read();}
-    const data = await store.commit(values);
+    const data = await store.commit(values, {recovering});
     // Commit is durable before acknowledgment; replay after a crash is deduplicated by Store.
-    const temporary = this.file + `.${process.pid}.tmp`;
-    let handle;
-    try {handle = await fs.open(temporary, 'w', 0o600); await handle.sync(); await handle.close(); handle = null; await fs.rename(temporary, this.file);}
-    finally {await handle?.close(); await fs.unlink(temporary).catch(() => {});}
+    // History is durable. Either the old journal (deduplicated on replay) or an empty
+    // replacement is a valid crash state. No second data flush is needed for zero bytes.
+    const temporary = this.file + `.${process.pid}.${crypto.randomUUID()}.tmp`;
+    try {
+      await fs.writeFile(temporary, '', {flag: 'wx', mode: 0o600});
+      await fs.rename(temporary, this.file);
+    } finally {await fs.unlink(temporary).catch(() => {});}
     if (recovering) this.recovered += values.length;
     this.pending = []; this.memory = []; this.bytes = 0; this.stamp = null; this.damaged = false; this.issue = '';
     return data;
@@ -67,7 +70,15 @@ class ObservationQueue {
     if (this.pending.length + fresh.length > this.maxItems || this.bytes + Buffer.byteLength(encoded) > this.maxBytes) {this.memory = fresh; this.issue = '미저장 관측 대기 공간이 가득 찼습니다. 새 조회를 중지합니다.'; throw new Error(this.issue);}
     if (fresh.length) {
       let handle;
-      try {await fs.mkdir(this.dir, {recursive: true}); handle = await fs.open(this.file, 'a', 0o600); await handle.writeFile(encoded); await handle.sync(); this.pending.push(...fresh); this.memory = []; this.bytes += Buffer.byteLength(encoded); this.stamp = null;}
+      try {
+        await fs.mkdir(this.dir, {recursive:true});
+        handle = await fs.open(this.file, 'a', 0o600);
+        await handle.writeFile(encoded);
+        const barriers = await Promise.allSettled([handle.sync(), syncDirectory(this.dir)]);
+        const failure = barriers.find(result => result.status === 'rejected');
+        if (failure) throw failure.reason;
+        this.pending.push(...fresh); this.memory = []; this.bytes += Buffer.byteLength(encoded); this.stamp = null;
+      }
       catch (error) {this.memory = fresh; this.issue = '관측 임시 저장 실패: 저장 공간을 확인하세요. 새 조회를 중지합니다.'; throw error;}
       finally {await handle?.close();}
     }

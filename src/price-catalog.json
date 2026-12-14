@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1
-, "version": "2026-11-25.1"
+, "version": "2026-12-14.1"
 , "verifiedAt": "2026-10-22"
 , "currency": "USD"
 , "unit": "per-million-tokens"
@@ -10,7 +10,7 @@
       "id": "openai-api"
     , "url": "https://developers.openai.com/api/docs/pricing"
     , "title": "Pricing | OpenAI API"
-    , "verifiedAt": "2026-11-25"
+    , "verifiedAt": "2026-12-14"
     , "documentVersion": null
     , "publishedAt": null
     , "lastModified": null
@@ -48,7 +48,7 @@
       "id": "openai-subscription"
     , "url": "https://learn.chatgpt.com/docs/pricing"
     , "title": "Pricing | ChatGPT Learn"
-    , "verifiedAt": "2026-11-25"
+    , "verifiedAt": "2026-12-14"
     , "documentVersion": null
     , "publishedAt": null
     , "lastModified": null
@@ -184,6 +184,23 @@
       , "Fast"
       , "Ultrafast"
       ]
+    }
+  , "gpt-6.3-astra": {
+      "provider": "codex"
+    , "sourceId": "openai-api"
+    , "verifiedAt": "2026-12-14"
+    , "input": 8
+    , "cached": 0.4
+    , "output": 40
+    , "cacheWrite30m": 10
+    , "cacheWrite12h": 20
+    , "modes": [
+        "Standard"
+      , "Fast"
+      ]
+    , "modeMultipliers": {"Standard": 1, "Fast": 2}
+    , "purchasedCreditMultipliers": {"Standard": 1, "Fast": 2}
+    , "unverifiedLongAbove": 272000
     }
   , "gpt-6.2-astra": {
       "provider": "codex"
@@ -433,7 +450,12 @@
     }
   }
 , "creditModels": {
-    "gpt-6.2-astra": {
+    "gpt-6.3-astra": {
+      "input": 200
+    , "cached": 10
+    , "output": 1000
+    }
+  , "gpt-6.2-astra": {
       "input": 200
     , "cached": 10
     , "output": 1000

@@ -144,3 +144,22 @@ test('invalid or unverified error horizons cannot displace the observed anchor o
   ]}};
   assert.deepEqual(forecast.curve(value, last, {}, now).range, []);
 });
+test('indexed calibration matches independent forecasts at clipped quarters, with rest, recovery, and archived cells', () => {
+  const n = 900, start = Date.UTC(2026,10,1), quantum=15*minute;
+  const points = Array.from({length:n}, (_,i) => {
+    const time = start + i * 7 * minute + 13000, cycle = Math.floor(i/200), step = i%200;
+    return {time, reset:start+(cycle+1)*200*7*minute, plan:'same', mult:1, segment:cycle,
+      value:Math.floor(step/3) / 2, delta:step%3 ? 0 : .5, continuous:step!==0,
+      ...(step===0 ? {event:{kind:'scheduled-reset'}} : {})};
+  });
+  const opts={...forecast.settings({patternDays:2,timeZone:'America/New_York'}), since:start+21*minute,
+    archiveCells:[{key:Math.floor(start/quantum)-2,ms:quantum,consumed:0,segment:'archived'}]};
+  const indices=[400,435,580,690,880], prefix={}, activityJob={points,from:points[400].time-2*24*hour,until:points[880].time};
+  const recentHistory=forecast.recentHistory(points,opts.since);
+  for (const i of indices) {
+    const seen=points.slice(0,i+1);
+    assert.deepEqual(forecast.calibrationEstimates(seen,'week',{...opts,patternPrefix:prefix,
+      recentHistory,projectionPrefix:points,prefixLength:seen.length,activityJob}),
+      ['seasonal','recent','historical','activity'].map(method=>forecast.estimate(seen,'week',{...opts,method})));
+  }
+});

@@ -1157,18 +1157,7 @@
         }
         return;
       }
-      if (message?.type === 'data') {
-        const nextDiagnostics = Boolean(message.diagnosticsEnabled), nextAnalysis = message.analysisEnabled !== false;
-        const changed = nextDiagnostics !== diagnosticsFlag || nextAnalysis !== analysisFlag;
-        diagnosticsFlag = nextDiagnostics; analysisFlag = nextAnalysis;
-        if (!nextAnalysis && conversationStore.size) {clearAllConversations(true); if (isOpen()) persist();}
-        if (isOpen()) {
-          syncHeader();
-          el('details-diagnostics').hidden = el('tab-conversation').getAttribute('aria-selected') === 'true' || !nextDiagnostics || report?.diagnostics?.enabled === false;
-          if (changed && report && !latest) {preview = null; request();}
-        }
-        return;
-      }
+      // Model updates (full 'data' or incremental 'dataUpdate') arrive through app.js modelChanged().
       if (!isOpen() || !latest || message?.requestId !== latest || !['details', 'detailsError'].includes(message.type)) return;
       dialog.removeAttribute('aria-busy'); latest = '';
       if (message.type === 'detailsError' || !message.data || typeof message.data !== 'object') {
@@ -1190,6 +1179,18 @@
       el('details-diagnostics').replaceChildren();
     };
     return {
+      // app.js calls this after it applies a full or incremental model, so settings changes reach an open dialog.
+      modelChanged(next) {
+        const nextDiagnostics = Boolean(next?.diagnosticsEnabled), nextAnalysis = next?.analysisEnabled !== false;
+        const changed = nextDiagnostics !== diagnosticsFlag || nextAnalysis !== analysisFlag;
+        diagnosticsFlag = nextDiagnostics; analysisFlag = nextAnalysis;
+        if (!nextAnalysis && conversationStore.size) {clearAllConversations(true); if (isOpen()) persist();}
+        if (isOpen()) {
+          syncHeader();
+          el('details-diagnostics').hidden = el('tab-conversation').getAttribute('aria-selected') === 'true' || !nextDiagnostics || report?.diagnostics?.enabled === false;
+          if (changed && report && !latest) {preview = null; request();}
+        }
+      },
       open(value, target) {
         selection = {provider: value.provider, window: value.window, time: value.time, start: value.start, end: value.end};
         clearAllConversations(true);

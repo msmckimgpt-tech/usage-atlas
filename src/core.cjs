@@ -6,6 +6,11 @@ const catalog = require('../media/provider-visibility.js');
 const recordLimit = 50000, compactionMargin = 256, fileLimit = 32 * 1024 * 1024;
 const hash = value => crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 20);
 const number = x => typeof x === 'number' && Number.isFinite(x);
+async function syncDirectory(dir) {
+  if (process.platform === 'win32') return;
+  const handle = await fs.open(dir, 'r');
+  try {await handle.sync();} finally {await handle.close();}
+}
 function windowValue(percent, reset) {
   const r = typeof reset === 'number' ? reset * 1000 : Date.parse(reset);
   return number(percent) && percent >= 0 && percent <= 100 && number(r) ? {used: percent, reset: Math.round(r / 60000) * 60000} : null;
@@ -45,6 +50,15 @@ function sanitize(s) {
   if (/^\d{4}-\d{2}$/.test(s.spendPeriod)) out.spendPeriod = s.spendPeriod;
   if (catalog.isAntigravity(s.provider) && typeof s.label === 'string' && s.label.length <= 80 && !/[\x00-\x1f]/.test(s.label)) out.label = s.label;
   return out;
+}
+const observationKey = row => `${row.provider}/${row.account}/${row.time}`;
+function freshObservations(clean, cutoff, exists) {
+  const fresh = [], seen = new Set();
+  for (const row of clean) {
+    const key = observationKey(row);
+    if (row.time >= cutoff && !seen.has(key) && !exists(row, key)) { seen.add(key); fresh.push(row); }
+  }
+  return fresh.sort((a, b) => a.time - b.time);
 }
 function series(records, provider, key, capacities = [], maxGap = 1800000) {
   return quotaSeries(currentRecords(records, provider), key, capacities, maxGap, undefined, displayAccountBreaks(records, provider));
@@ -149,24 +163,74 @@ function ledgerSeries(list, provider, maxGap, carry) {
   if (carry) Object.assign(carry, {amount, prev});
   return {unit, points, available: points.some(p => p.amount !== null), total: amount};
 }
-function project(records, capacities = [], maxGap = 1800000, enrich, forecast) {
-  return Object.fromEntries(catalog.ids(records).map(id => {
-    const mine = currentRecords(records, id), ledger = ledgerSeries(mine, id, maxGap);
-    const displayBreaks = displayAccountBreaks(records, id);
-    const transitions = Object.fromEntries(['five', 'week'].map(w => [w, windowTransitions(mine, w)]));
-    const credit = creditValues(mine, ledger.points, transitions.week);
-    const attach = points => {for (let i = 0; i < points.length; i++) points[i].credit = credit[i]; return points;};
-    const windows = Object.fromEntries(['five', 'week'].map(w => [w, attach(quotaSeries(mine, w, capacities, maxGap, transitions[w], displayBreaks))]));
-    attach(ledger.points);
-    enrich?.(id, mine, windows, ledger.points);
-    const forecastValue = forecast?.(id, mine, windows, records);
+function projectionRows(mine, id, capacities, maxGap, displayBreaks, enrich, state) {
+  const transitions = Object.fromEntries(['five', 'week'].map(w => [w, windowTransitions(mine, w, state?.transitions[w])]));
+  const ledger = ledgerSeries(mine, id, maxGap, state?.ledger);
+  const credit = creditValues(mine, ledger.points, transitions.week, state?.credit);
+  const attach = points => {for (let i = 0; i < points.length; i++) points[i].credit = credit[i]; return points;};
+  const windows = Object.fromEntries(['five', 'week'].map(w => [w, attach(quotaSeries(mine, w, capacities, maxGap, transitions[w], displayBreaks, state?.quota[w]))]));
+  attach(ledger.points);
+  enrich?.(id, mine, windows, ledger.points, state);
+  return {ledger, transitions, windows};
+}
+function appendProjection(prefix, tail) {
+  if (!prefix) return tail;
+  const both = field => Object.fromEntries(['five', 'week'].map(w => [w, prefix[field][w].concat(tail[field][w])]));
+  return {windows: both('windows'), transitions: both('transitions'), ledger: {...tail.ledger, available: prefix.ledger.available || tail.ledger.available, points: prefix.ledger.points.concat(tail.ledger.points)}};
+}
+function incrementalRows(mine, id, capacities, gap, breaks, incremental) {
+  // Conversion of historical totals depends on the multiplier of the newest plan.
+  const last = mine.at(-1);
+  const mult = Object.fromEntries(['five', 'week'].map(w => [w, quotaSeries([last], w, capacities, gap)[0].mult]));
+  let cache = incremental.groups.get(id);
+  if (!cache || cache.account !== last.account || cache.mult.five !== mult.five || cache.mult.week !== mult.week ||
+      cache.rows.length > mine.length || cache.rows.some((row, i) => row !== mine[i])) {
+    cache = {account:last.account, mult, rows:[], samples:{}, state:{ledger:{}, credit:{}, transitions:{five:{}, week:{}}, quota:{five:{}, week:{}}, conversions:new Map(), billing:new Map()}};
+    incremental.groups.set(id, cache);
+  }
+  const calculate = (rows, state) => projectionRows(rows, id, capacities, gap, breaks, incremental.enrich(id, mult, state), state);
+  // Keep a small mutable tail for frequent single-observation corrections.
+  const prefixEnd = Math.floor(mine.length / 16) * 16;
+  if (prefixEnd > cache.rows.length) {
+    cache.prefix = appendProjection(cache.prefix, calculate(mine.slice(cache.rows.length, prefixEnd), cache.state));
+    cache.rows = mine.slice(0, prefixEnd);
+  }
+  const result = mine.length === prefixEnd ? cache.prefix : appendProjection(cache.prefix, calculate(mine.slice(prefixEnd), structuredClone(cache.state)));
+  return {...result, samples:cache.samples, prefixEnd};
+}
+function project(records, capacities = [], maxGap = 1800000, enrich, forecast, incremental) {
+  const groups = incremental?.groupsById;
+  const ids = groups && groups.size <= 2 && [...groups.keys()].every(id => id === 'codex' || id === 'claude') ? ['codex','claude'] : catalog.ids(records);
+  return Object.fromEntries(ids.map(id => {
+    const cached = incremental?.reuse?.(id);
+    if (cached) return [id,cached];
+    const source = incremental?.groupsById?.get(id) ?? records;
+    const account = source.at(-1)?.account;
+    const singleAccount = groups?.has(id) && source.every((r,i) => r.account === account && (!i || r.time >= source[i-1].time));
+    const mine = singleAccount ? source : currentRecords(source, id), displayBreaks = displayAccountBreaks(source, id);
+    // Other accounts can introduce display breaks between otherwise identical AGY rows.
+    const {ledger, windows, transitions, samples, prefixEnd} = incremental && mine.length && !displayBreaks
+      ? incrementalRows(mine, id, capacities, maxGap, displayBreaks, incremental)
+      : projectionRows(mine, id, capacities, maxGap, displayBreaks, enrich);
+    const forecastValue = forecast?.(id, mine, windows, source);
     const events = ['five', 'week'].flatMap(w => transitions[w].filter(Boolean).map(event => ({...event, window: w, value: Math.abs(event.before - event.after)}))).sort((a, b) => a.time - b.time);
     const latestChanges = new Map();
     for (const event of events) if (event.kind === 'schedule-change') latestChanges.set(event.window, event);
     const eventKey = e => `${e.window}/${e.time}/${e.kind}`;
     const sampled = new Map(thin(events, 2000).map(e => [eventKey(e), e]));
     for (const e of latestChanges.values()) sampled.set(eventKey(e), e);
-    return [id, {...(forecastValue ? {forecast: forecastValue} : {}), last: mine.at(-1), first: mine[0]?.time, events: [...sampled.values()].sort((a,b) => a.time-b.time).map(({value, continuous, ...e}) => e), eventCount: events.length, windows: Object.fromEntries(['five', 'week'].map(w => [w, thin(windows[w], 2000)])), ledger: thin(ledger.points, 1500), ledgerUnit: ledger.unit, ledgerAvailable: ledger.available, creditTotal: ledger.total}];
+    const visibleEvents = [...sampled.values()].sort((a,b) => a.time-b.time).map(({value, continuous, ...e}) => e);
+    if (samples) {
+      const old = samples.events || [];
+      for (let i = 0; i < visibleEvents.length && i < old.length; i++) {
+        const event = visibleEvents[i];
+        if (Object.keys(event).length === Object.keys(old[i]).length && Object.keys(event).every(k => event[k] === old[i][k])) visibleEvents[i] = old[i];
+      }
+      samples.events = visibleEvents;
+    }
+    const result = {...(forecastValue ? {forecast: forecastValue} : {}), last: mine.at(-1), first: mine[0]?.time, events: visibleEvents, eventCount: events.length, windows: Object.fromEntries(['five', 'week'].map(w => [w, thin(windows[w], 2000, samples && (samples[w] ||= {}), prefixEnd)])), ledger: thin(ledger.points, 1500, samples && (samples.ledger ||= {}), prefixEnd), ledgerUnit: ledger.unit, ledgerAvailable: ledger.available, creditTotal: ledger.total};
+    incremental?.save?.(id,result);
+    return [id,result];
   }));
 }
 function creditValues(list, ledger, transitions = windowTransitions(list, 'week'), carry) {
@@ -320,7 +384,8 @@ class Store {
     }
     try {return await fn();} finally {await handle.close(); await fs.unlink(lock).catch(() => {});}
   }
-  async read() {
+  async read(retries = 0) {
+    const retry = () => {if (retries >= 3) throw Error('기록을 읽는 중 파일이 계속 변경되었습니다.'); return this.read(retries + 1);};
     let handle;
     try {
       const file = path.join(this.dir, 'history.jsonl');
@@ -329,24 +394,67 @@ class Store {
       const stat = await handle.stat(), stamp = this.stamp(stat);
       if (stat.size > fileLimit) throw new Error('기록 파일 크기 제한 초과');
       if (this.cachedStamp === stamp) return this.trim();
-      const incremental = this.complete && stat.birthtimeMs > 0 && this.identity === `${stat.dev}/${stat.ino}/${stat.birthtimeMs}` && stat.size > this.size;
-      const offset = incremental ? this.size : 0, bytes = Buffer.alloc(stat.size - offset);
-      let read = 0;
-      while (read < bytes.length) {const result = await handle.read(bytes, read, bytes.length - read, offset + read); if (!result.bytesRead) break; read += result.bytesRead;}
-      const text = bytes.toString('utf8', 0, read), out = incremental ? [...this.cached] : [];
-      let corrupt = false, count = incremental ? this.physicalCount : 0; const archiveRows = [];
-      for (const line of text.split('\n')) {if (!line) continue; try {const row = sanitize(JSON.parse(line)); out.push(row); if (this.archive) archiveRows.push(row); count++;} catch {corrupt = true;}}
-      if (this.archive) this.archivePending = this.archivePending.concat(archiveRows).slice(-recordLimit - compactionMargin);
+      const priorSize = this.size, priorHash = this.contentHash, priorRows = this.cached, priorCount = this.physicalCount, priorFirst = this.physicalFirst;
+      let incremental = this.complete && this.contentHash && stat.birthtimeMs > 0 && this.identity === `${stat.dev}/${stat.ino}/${stat.birthtimeMs}` && stat.size > this.size;
+      let digest = crypto.createHash('sha256');
+      const block = Buffer.allocUnsafe(incremental ? 524288 : 65536);
+      let offset = 0;
+      async function readBlock(end) {
+        const {bytesRead} = await handle.read(block, 0, Math.min(block.length, end - offset), offset);
+        if (!bytesRead) throw Error('기록을 읽는 중 파일이 변경되었습니다.');
+        offset += bytesRead;
+        const bytes = block.subarray(0, bytesRead);
+        digest.update(bytes);
+        return bytes;
+      }
+      // Another window or editor can rewrite the prefix and grow the same inode.
+      if (incremental) {
+        while (offset < priorSize) await readBlock(priorSize);
+        incremental = digest.copy().digest('hex') === priorHash.copy().digest('hex');
+        if (!incremental) {offset = 0; digest = crypto.createHash('sha256');}
+      }
+      const out = incremental ? priorRows.slice() : [], archiveRows = [], newKeys = [];
+      let corrupt = false, count = incremental ? priorCount : 0, tail = '';
+      const decoder = new (require('node:string_decoder').StringDecoder)('utf8');
+      const accept = line => {
+        if (!line) return;
+        try {
+          const row = sanitize(JSON.parse(line)); out.push(row);
+          if (this.archive) archiveRows.push(row);
+          if (incremental) newKeys.push(this.key(row));
+          count++;
+        } catch {corrupt = true;}
+      };
+      while (offset < stat.size) {
+        const lines = (tail + decoder.write(await readBlock(Math.min(stat.size,offset+65536)))).split('\n');
+        tail = lines.pop();
+        for (const line of lines) accept(line);
+      }
+      tail += decoder.end(); accept(tail);
+      if (this.stamp(await handle.stat()) !== stamp || this.stamp(await fs.stat(file)) !== stamp) return retry();
       if (out.some((r, i) => i > 0 && r.time < out[i - 1].time)) out.sort((a, b) => a.time - b.time);
-      this.cached = out; this.keys = new Set(out.map(s => this.key(s))); this.physicalCount = count;
-      this.physicalFirst = incremental ? this.physicalFirst : out[0]?.time;
-      this.complete = !corrupt && (!text.length || text.endsWith('\n')) && read === bytes.length && this.stamp(await handle.stat()) === stamp;
+      const keys = incremental ? this.keys : new Set();
+      for (let i = 0; !incremental && i < out.length; i++) {
+        keys.add(this.key(out[i]));
+        if (i && i % 1024 === 0) await require('node:timers/promises').setImmediate();
+      }
+      if (this.stamp(await fs.stat(file)) !== stamp) return retry();
+      if (this.cachedStamp === stamp) return this.trim();
+      if (incremental && this.cached !== priorRows) return retry();
+      for (const key of newKeys) keys.add(key);
+      if (this.archive) {
+        this.archiveSnapshotStamp = !incremental && !this.archivePending.length ? stamp : null;
+        this.archivePending = this.archivePending.concat(archiveRows).slice(-recordLimit - compactionMargin);
+      }
+      this.cached = out; this.keys = keys; this.physicalCount = count;
+      this.physicalFirst = incremental ? priorFirst : out[0]?.time;
+      this.complete = !corrupt && !tail; this.contentHash = digest;
       this.cachedStamp = stamp; this.identity = `${stat.dev}/${stat.ino}/${stat.birthtimeMs}`; this.size = stat.size;
       return this.trim();
-    } catch (e) {if (e.code === 'ENOENT') {this.cachedStamp = null; this.cached = []; this.keys = new Set(); this.physicalCount = 0; this.complete = false; return this.cached;} throw e;}
+    } catch (e) {if (e.code === 'ENOENT') {if (this.cachedStamp === null && this.cached?.length === 0) return this.cached; this.cachedStamp = null; this.contentHash = null; this.cached = []; this.keys = new Set(); this.physicalCount = 0; this.complete = false; return this.cached;} throw e;}
     finally {await handle?.close();}
   }
-  key(s) {return `${s.provider}/${s.account}/${s.time}`;}
+  key(s) {return observationKey(s);}
   stamp(stat) {return `${stat.dev}/${stat.ino}/${stat.birthtimeMs}/${stat.mtimeMs}/${stat.ctimeMs}/${stat.size}`;}
   trim() {
     const cutoff = Date.now() - this.retentionDays * 86400000;
@@ -355,15 +463,27 @@ class Store {
     if (start) {for (let i = 0; i < start; i++) this.keys.delete(this.key(this.cached[i])); this.cached = this.cached.slice(start);}
     return this.cached;
   }
-  async commit(additions) {
+  async commit(additions, {recovering = false} = {}) {
     const clean = additions.map(sanitize);
-    const data = await this.read(), fresh = [], keys = new Set();
-    if (this.archive) {await this.archive.append(this.archivePending.concat(clean)); this.archivePending = [];}
+    const data = await this.read();
+    if (this.archive) {
+      const pending = this.archivePending;
+      const archived = pending.length && this.archiveSnapshotStamp && await this.archive.appendSeeded?.(this.archiveSnapshotStamp, clean);
+      if (!archived) await this.archive.append(pending.concat(clean));
+      if (pending === this.archivePending) {this.archivePending = []; this.archiveSnapshotStamp = null;}
+    }
     const cutoff = Date.now() - this.retentionDays * 86400000;
-    for (const s of clean) {const key = this.key(s); if (s.time >= cutoff && !this.keys.has(key) && !keys.has(key)) {keys.add(key); fresh.push(s);}}
-    fresh.sort((a, b) => a.time - b.time);
+    const fresh = freshObservations(clean, cutoff, (_, key) => this.keys.has(key));
     const compact = !this.complete || this.physicalCount + fresh.length > recordLimit + compactionMargin || this.physicalFirst < cutoff - 86400000 || fresh[0]?.time < (data.at(-1)?.time ?? 0) || fresh.length > compactionMargin || this.size > fileLimit - 1048576;
-    if (!fresh.length && !compact) return data;
+    if (!fresh.length && !compact) {
+      // A prior failed fsync can leave readable, uncommitted bytes in the page cache.
+      if (recovering) {
+        const handle = await fs.open(path.join(this.dir, 'history.jsonl'), 'r+');
+        try {await handle.sync();} finally {await handle.close();}
+        await syncDirectory(this.dir);
+      }
+      return data;
+    }
     const kept = [...data, ...fresh];
     if (compact) kept.sort((a, b) => a.time - b.time);
     const retained = kept.slice(-recordLimit), file = path.join(this.dir, 'history.jsonl'), tmp = path.join(this.dir, `history.${process.pid}.tmp`);
@@ -371,11 +491,18 @@ class Store {
     try {
       handle = await fs.open(compact ? tmp : file, compact ? 'w' : 'a', 0o600);
       const write = compact ? retained : fresh;
-      for (let i = 0; i < write.length; i += 128) await handle.writeFile(write.slice(i, i + 128).map(s => JSON.stringify(s)).join('\n') + '\n');
+      const digest = compact ? crypto.createHash('sha256') : this.contentHash.copy();
+      for (let i = 0; i < write.length; i += 128) {
+        const text = write.slice(i, i + 128).map(s => JSON.stringify(s)).join('\n') + '\n';
+        await handle.writeFile(text); digest.update(text);
+      }
       await handle.sync(); await handle.close(); handle = null;
-      if (compact) await fs.rename(tmp, file);
+      if (compact) {
+        await fs.rename(tmp, file);
+        await syncDirectory(this.dir);
+      }
       const stat = await fs.stat(file);
-      this.cached = retained;
+      this.contentHash = digest; this.cached = retained;
       if (compact) this.keys = new Set(retained.map(s => this.key(s)));
       else {for (const s of fresh) this.keys.add(this.key(s)); for (let i = 0; i < kept.length - retained.length; i++) this.keys.delete(this.key(kept[i]));}
       this.cachedStamp = this.stamp(stat); this.identity = `${stat.dev}/${stat.ino}/${stat.birthtimeMs}`; this.size = stat.size; this.complete = true;
@@ -387,13 +514,23 @@ class Store {
   }
   async append(records) {const op = this.queue.then(() => this.withLock(() => this.commit(records))); this.queue = op.catch(() => {}); return op;}
 }
-function thin(points, budget) {
+function thin(points, budget, memo, prefixEnd = 0) {
   if (points.length <= budget) return points;
-  const fields = points.some(p => p.credit) ? [p => p.value ?? p.amount, p => p.delta, p => p.credit.usage, p => p.credit.delta] : [p => p.value ?? p.amount];
-  if (points.some(p => p.billing)) fields.push(p => p.billing?.usage, p => p.billing?.delta, p => p.billing?.total);
-  if (points.some(p => p.creditEstimate)) fields.push(p => p.creditEstimate?.usage, p => p.creditEstimate?.delta, p => p.creditEstimate?.nativeUsage, p => p.creditEstimate?.nativeDelta);
-  const kept = new Set([0, points.length - 1]), resetIndexes = [];
-  for (let i = 0; i < points.length; i++) if (isReset(points[i].event)) resetIndexes.push(i);
+  const prefix = memo && (memo.summary ||= {end:0, resets:[], credit:false, billing:false, estimate:false});
+  const resetIndexes = prefix ? [...prefix.resets] : [];
+  let credit = !!prefix?.credit, billing = !!prefix?.billing, estimate = !!prefix?.estimate;
+  for (let i = prefix?.end || 0; i < points.length; i++) {
+    const point = points[i];
+    credit ||= !!point.credit;
+    billing ||= !!point.billing;
+    estimate ||= !!point.creditEstimate;
+    if (isReset(point.event)) resetIndexes.push(i);
+    if (prefix && i + 1 === prefixEnd) Object.assign(prefix, {end:prefixEnd, resets:resetIndexes.slice(), credit, billing, estimate});
+  }
+  const fields = credit ? [p => p.value ?? p.amount, p => p.delta, p => p.credit.usage, p => p.credit.delta] : [p => p.value ?? p.amount];
+  if (billing) fields.push(p => p.billing?.usage, p => p.billing?.delta, p => p.billing?.total);
+  if (estimate) fields.push(p => p.creditEstimate?.usage, p => p.creditEstimate?.delta, p => p.creditEstimate?.nativeUsage, p => p.creditEstimate?.nativeDelta);
+  const kept = new Set([0, points.length - 1]);
   const eventStride = Math.max(1, Math.ceil(resetIndexes.length / Math.max(1, Math.floor(budget / 6))));
   for (let i = 0; i < resetIndexes.length; i += eventStride) {
     const index = resetIndexes[i], fromTime = points[index].event.fromTime;
@@ -404,16 +541,35 @@ function thin(points, budget) {
     for (const k of [previous, index, index + 1]) if (k >= 0 && k < points.length) kept.add(k);
   }
   const stride = Math.ceil(points.length / (Math.max(1, budget - kept.size) / (2 + 2 * fields.length)));
+  const shape = stride + '/' + fields.length;
+  if (memo && memo.shape !== shape) {
+    const previous = memo.previousShape;
+    memo.previousShape = {shape:memo.shape, buckets:memo.buckets, output:memo.output};
+    memo.shape = shape;
+    memo.buckets = previous?.shape === shape ? previous.buckets : new Map();
+    memo.output = previous?.shape === shape ? previous.output : new Map();
+  }
   for (let i = 0; i < points.length; i += stride) {
     const end = Math.min(points.length, i + stride);
-    kept.add(i); kept.add(end - 1);
+    const cached = memo?.buckets.get(i);
+    if (cached && end <= prefixEnd && end - i === stride) {for (const index of cached) kept.add(index); continue;}
+    const picked = [i, end - 1];
     for (const field of fields) {
-      let min = i, max = i;
-      for (let j = i; j < end; j++) {if ((field(points[j]) ?? 0) < (field(points[min]) ?? 0)) min = j; if ((field(points[j]) ?? 0) > (field(points[max]) ?? 0)) max = j;}
-      kept.add(min); kept.add(max);
+      let min = i, max = i, low = field(points[i]) ?? 0, high = low;
+      for (let j = i + 1; j < end; j++) {
+        const value = field(points[j]) ?? 0;
+        if (value < low) {low = value; min = j;}
+        if (value > high) {high = value; max = j;}
+      }
+      picked.push(min, max);
     }
+    for (const index of picked) kept.add(index);
+    if (memo && end <= prefixEnd && end - i === stride) memo.buckets.set(i, picked);
   }
   return [...kept].sort((a, b) => a - b).map((i, n, a) => {
+    const previous = n ? a[n - 1] : -1;
+    const saved = memo?.output.get(i);
+    if (saved && i < prefixEnd && saved.previous === previous) return saved.point;
     let continuous = n > 0, totalContinuous = n > 0;
     const credit = points[i].credit && {...points[i].credit};
     const estimate = points[i].creditEstimate && {...points[i].creditEstimate};
@@ -424,7 +580,9 @@ function thin(points, budget) {
       if (credit) for (const key of ['usageContinuous', 'deltaContinuous', 'totalContinuous']) credit[key] &&= !!points[j].credit[key];
       if (estimate) for (const key of ['usageContinuous', 'deltaContinuous', 'totalContinuous', 'nativeUsageContinuous', 'nativeDeltaContinuous', 'nativeTotalContinuous']) estimate[key] &&= !!points[j].creditEstimate?.[key];
     }
-    return {...points[i], continuous, ...('totalContinuous' in points[i] ? {totalContinuous} : {}), ...(credit ? {credit} : {}), ...(estimate ? {creditEstimate: estimate} : {}), ...(billing ? {billing} : {})};
+    const point = {...points[i], continuous, ...('totalContinuous' in points[i] ? {totalContinuous} : {}), ...(credit ? {credit} : {}), ...(estimate ? {creditEstimate: estimate} : {}), ...(billing ? {billing} : {})};
+    if (memo && i < prefixEnd) memo.output.set(i, {point, previous});
+    return point;
   });
 }
-module.exports = {hash, windowValue, codexSnapshot, claudeSnapshot, validSnapshot, sanitize, series, creditLedger, creditModes, project, ProjectionStream, Store, thin};
+module.exports = {freshObservations, syncDirectory, hash, windowValue, codexSnapshot, claudeSnapshot, validSnapshot, sanitize, series, creditLedger, creditModes, project, ProjectionStream, Store, thin};

@@ -55,16 +55,20 @@
     const input = provider?.events || [];
     return antigravity(id) && mode === 'usage' && smoothing(antigravitySmoothingMinutes) > 0 ? input.filter(e => e.kind !== 'decrease' || e.before - e.after > 1) : input;
   }
-  function quota(provider, id, w, {mode = 'usage', basis = 'current', credit = false, creditMode = 'money', antigravitySmoothingMinutes = 5} = {}) {
+  function quota(provider, id, w, {mode = 'usage', basis = 'current', credit = false, creditMode = 'money', antigravitySmoothingMinutes = 5} = {}, memo) {
     const raw = provider?.windows?.[w] || [], input = antigravity(id) && mode === 'usage' ? stabilize(raw, antigravitySmoothingMinutes) : raw, currentMult = input.at(-1)?.mult;
     const known = number(currentMult) && (mode !== 'total' || input.at(-1)?.cumulativeKnown !== false);
     const estimateCredit = credit && creditMode === 'estimate' && (provider?.ledgerAvailable ?? number(provider?.last?.spentUsd));
+    const previous = memo?.raw, previousPoints = memo?.points;
+    const canReuse = input === raw && previous && memo.mult === currentMult && memo.known === known &&
+      memo.mode === mode && memo.basis === basis && memo.estimateCredit === estimateCredit;
     const points = input.map((p, i) => {
+      if (canReuse && previous[i] === p && (!i || previous[i - 1] === input[i - 1])) return previousPoints[i];
       const calibrated = mode === 'total' ? known : number(p.mult);
       const factor = basis === 'base' && calibrated ? p.mult : 1;
       let y = p.value === null ? null : mode === 'usage' ? p.value * factor : mode === 'delta' ? (p.delta === null ? null : p.delta * factor) : (known ? p.cumulative / (basis === 'base' ? 1 : currentMult) : p.nativeCumulative);
       let estimated = false;
-      const extra = creditGraphs.value(p, mode, mode === 'total' && !known ? 'current' : basis, currentMult);
+      const extra = estimateCredit && creditGraphs.value(p, mode, mode === 'total' && !known ? 'current' : basis, currentMult);
       if (number(y) && estimateCredit) {if (number(extra.y)) {y += extra.y; estimated = true;} else y = null;}
       const continuous = mode === 'total' ? p.totalContinuous ?? p.continuous : p.displayContinuous ?? (p.continuous || mode === 'usage' && cycleTail(input[i - 1], p));
       const segment = mode === 'total' ? p.cumulativeSegment ?? p.segment : p.displayContext ?? p.segment;
@@ -72,6 +76,7 @@
       const gapContext = segment == null || estimated && creditSegment == null ? null : segment + '/' + (estimated ? creditSegment : '');
       return {...p, y, estimated: estimated || !!p.displayEstimated, calibrated, gapContext, gapPolicy: mode === 'total' ? 'cumulative' : 'cycle', resetEstimated: mode === 'delta' ? !!p.estimatedDelta : mode === 'total' && !!p.cumulativeEstimated, continuous: !!(continuous && (!estimated || extra.continuous && p.credit?.[mode + 'Continuous']))};
     });
+    if (memo && input === raw) Object.assign(memo, {raw, points, mult:currentMult, known, mode, basis, estimateCredit});
     if (basis === 'base' && mode !== 'total') return [true, false].map(known => ({id, w, known, points: points.map((p, i) => ({...p, y: p.calibrated === known ? p.y : null, continuous: p.continuous && i > 0 && points[i - 1].calibrated === known}))}));
     return [{id, w, known, points}];
   }
@@ -134,8 +139,11 @@
     const out = []; let column = NaN, first = 0, last = 0, low = 0, high = 0, lowY = 0, highY = 0;
     const flush = () => {
       if (column !== column) return;
-      const picks = [first, low, high, last].sort((a, b) => a - b);
-      for (let i = 0; i < picks.length; i++) if (i === 0 || picks[i] !== picks[i - 1]) out.push(points[picks[i]]);
+      out.push(points[first]);
+      const a = Math.min(low, high), b = Math.max(low, high);
+      if (a > first && a < last) out.push(points[a]);
+      if (b > a && b < last) out.push(points[b]);
+      if (last > first) out.push(points[last]);
     };
     for (let i = lo; i < hi; i++) {
       const p = points[i], c = Math.floor(px(p)), y = py(p);

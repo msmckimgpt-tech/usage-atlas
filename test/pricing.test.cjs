@@ -143,7 +143,7 @@ test('Claude Haiku long threshold counts all inclusive input; boundary is strict
 
 test('catalog is immutable, versioned and retains official verification metadata', () => {
   assert.ok(Object.isFrozen(catalog.models['gpt-6.1-sol']));
-  assert.match(catalog.version, /^2026-11-25\./);
+  assert.match(catalog.version, /^2026-12-14\./);
   const original = call();
   const snapshot = structuredClone(original);
   const result = priceCall(original);
@@ -151,7 +151,7 @@ test('catalog is immutable, versioned and retains official verification metadata
   assert.equal(result.pricePolicyRef, `${catalog.version}/${result.pricePolicy}`);
   for (const source of catalog.sources) {
     assert.match(source.url, /^https:\/\/(?:developers\.openai\.com|learn\.chatgpt\.com|platform\.claude\.com|code\.claude\.com)\//);
-    assert.match(source.verifiedAt, /^2026-(?:10-22|11-25)$/);
+    assert.match(source.verifiedAt, /^2026-(?:10-22|11-25|12-14)$/);
     assert.equal(source.documentVersion, null);
     assert.ok(source.rawMetadata.section || source.rawMetadata.sections);
   }
@@ -186,6 +186,21 @@ test('GPT-6.2 Fast uses its own 2x multipliers while GPT-6.1 Terra keeps the pol
   near(fast.purchasedCredits, per(200) * 2); near(fast.subscriptionCredits, per(200) * 2);
   near(priceCall(call({model: 'gpt-6.1-terra', ...usage})).subscriptionCredits, per(25) * 2.5);
   near(priceCall(call({model: 'gpt-6.1-terra', ...usage})).purchasedCredits, per(25) * 2);
+});
+
+test('GPT-6.3 Astra bundled with Codex 0.177.4 uses its official API and credit rates (verified 2026-12-14)', () => {
+  const usage = {reasoning: null, input: U, cached: 0, output: U, cacheWrite30m: 0, cacheWrite12h: 0, mode: 'Standard'};
+  const standard = priceCall(call({model: 'gpt-6.3-astra', ...usage}));
+  near(standard.costUsd, per(8) + per(40));
+  assert.ok(standard.priceSource.some(url => url.includes('developers.openai.com/api/docs/pricing')));
+  near(standard.purchasedCredits, per(200) + per(1000));
+  const cache = priceCall(call({model: 'gpt-6.3-astra', reasoning: null, input: 4 * U, cached: U, output: 0, cacheWrite30m: U, cacheWrite12h: U, mode: 'Standard'}));
+  near(cache.costUsd, per(8) + per(0.4) + per(10) + per(20));
+  const fast = priceCall(call({model: 'gpt-6.3-astra', ...usage, mode: 'Fast'}));
+  near(fast.costUsd, 2 * (per(8) + per(40)));
+  near(fast.purchasedCredits, 2 * (per(200) + per(1000))); near(fast.subscriptionCredits, 2 * (per(200) + per(1000)));
+  assert.equal(priceCall(call({model: 'gpt-6.3-astra', ...usage, mode: 'Ultrafast'})).costUsd, null);
+  assert.equal(priceCall(call({model: 'gpt-6.3-astra', ...usage, input: 272001})).costUsd, null);
 });
 
 test('model IDs still absent from the price catalog (including unconfirmed aliases) stay unpriced instead of borrowing a neighbour rate', () => {

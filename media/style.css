@@ -1,10 +1,9 @@
-html{min-height:100%;box-sizing:border-box}
-body{box-sizing:border-box;height:100vh;min-height:0;overflow:hidden;margin:0;padding:8px;display:flex;align-items:center;justify-content:center;background:var(--vscode-editor-background,#fff)}
+html{--ua-bg:light-dark(#fff,#1a1d23);min-height:100%;box-sizing:border-box}
+body{box-sizing:border-box;height:100vh;min-height:0;overflow:hidden;margin:0;padding:8px;display:flex;align-items:center;justify-content:center;background:var(--ua-bg)}
 body>#usage-atlas{box-sizing:border-box;width:100%;max-width:var(--ua-page-width,1440px);height:var(--ua-page-height,100%);max-height:100%;min-height:0;display:flex;flex-direction:column;flex-shrink:1;overflow:auto;container:usage-atlas / inline-size;border-color:transparent}
 
 #usage-atlas{
   color-scheme:light dark
-  ;--ua-bg:light-dark(#fff,#1a1d23)
   ;--ua-panel:light-dark(#f3f5f8,#22262e)
   ;--ua-hover:light-dark(#e8ecf2,#2c313b)
   ;--ua-text:light-dark(#1b2431,#e8edf4)

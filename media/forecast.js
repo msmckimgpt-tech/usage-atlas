@@ -24,13 +24,35 @@
       , staleAfterMs: Math.max(15 * minute, clamp(value.intervalSeconds, 300, 1, 3600) * 3000)
     };
   }
+  function recentHistory(points, since) {
+    const starts = new Uint32Array(points.length), peaks = new Float64Array(points.length);
+    const durations = new Float64Array(points.length), gains = new Float64Array(points.length);
+    peaks[0] = points[0]?.value ?? NaN;
+    for (let i = 1; i < points.length; i++) {
+      const a = points[i-1], b = points[i], changed = a.plan !== b.plan || a.mult !== b.mult;
+      if (resetEvent(b) || changed || finite(since) && a.time <= since) {
+        starts[i] = i; peaks[i] = b.value ?? NaN;
+      } else {
+        starts[i] = starts[i-1]; peaks[i] = finite(b.value) && finite(peaks[i-1]) ? Math.max(b.value,peaks[i-1]) : b.value ?? peaks[i-1];
+      }
+      const dt = b.time - a.time;
+      if (!changed && b.continuous && finite(b.delta) && b.delta >= 0 && !b.estimatedDelta && !(b.recoveryExcluded > 0) && dt > 0) {
+        durations[i] = dt; gains[i] = b.delta * dt / dt;
+      }
+    }
+    return {starts, peaks, durations, gains};
+  }
   function recentEstimate(points, window, options = {}) {
     const config = settings(options), last = points.at(-1), lookbackMs = window === 'five' ? config.fiveMinutes * minute : config.weekHours * hour;
     const result = {state: 'insufficient', eta: null, observedAt: last?.time ?? null, reset: last?.reset ?? null, used: last?.value ?? null, lookbackMs, staleAfterMs: config.staleAfterMs, coverage: 0, sampleCount: 0, positiveSamples: 0, ratePerHour: null};
     if (!last || !finite(last.time) || !finite(last.value) || last.value < 0 || last.value > 100 || !finite(last.reset) || last.reset <= last.time) return {...result, state: 'missing'};
     if (last.value === 100) return {...result, state: 'exhausted'};
     let first = points.length - 1, peak = last.value;
-    while (first > 0 && !resetEvent(points[first])) {
+    const history = options.recentHistory;
+    if (history) {
+      first = history.starts[first]; peak = history.peaks[points.length - 1];
+    }
+    while (!history && first > 0 && !resetEvent(points[first])) {
       const before = points[first - 1];
       if (before.plan !== last.plan || before.mult !== last.mult || finite(options.since) && before.time <= options.since) break;
       if (finite(before.value)) peak = Math.max(peak, before.value);
@@ -43,13 +65,25 @@
       const a = points[i - 1], b = points[i];
       if (b.time <= start) break;
       const dt = b.time - a.time;
+      if (history) {
+        if (!history.durations[i]) continue;
+        const duration = b.time - Math.max(a.time,start);
+        coveredMs += duration;
+        consumed += duration === history.durations[i] ? history.gains[i] : b.delta * duration / history.durations[i];
+        sampleCount++;
+        if (b.delta > 0) positiveSamples++;
+        continue;
+      }
       if (!b.continuous || !finite(b.delta) || b.delta < 0 || b.estimatedDelta || b.recoveryExcluded > 0 || dt <= 0 || a.plan !== last.plan || a.mult !== last.mult) continue;
       const duration = b.time - Math.max(a.time, start);
       coveredMs += duration; consumed += b.delta * duration / dt; sampleCount++;
       if (b.delta > 0) positiveSamples++;
     }
     const coverage = span > 0 ? coveredMs / span : 0;
-    const anchor = points.slice(first).find(p => p.time >= start && finite(p.value));
+    let lo = first, hi = points.length;
+    while (lo < hi) {const mid = (lo + hi) >>> 1; if (points[mid].time < start) lo = mid + 1; else hi = mid;}
+    while (lo < points.length && !finite(points[lo].value)) lo++;
+    const anchor = points[lo];
     const netGrowth = anchor ? Math.max(0, last.value - anchor.value) : 0;
     const consumptionCoverage = netGrowth > 0 ? Math.min(1, consumed / netGrowth) : 1;
     const detail = {...result, coverage, consumptionCoverage, observedGrowth: consumed, netGrowth, sampleCount, positiveSamples, coveredMs, observedSpanMs: span, sampleStart: start};
@@ -62,9 +96,7 @@
     if (!finite(eta) || !finite(ratePerHour) || ratePerHour <= 0) return detail;
     return {...detail, ratePerHour, state: eta < last.reset ? 'predicted' : 'reset-first', eta: eta < last.reset ? eta : null};
   }
-  function patternEstimate(points, recent, config, options) {
-    const last = points.at(-1), cutoff = last.time - config.patternDays * day, through = ['insufficient', 'recovery'].includes(recent.state) && recent.reason !== 'unobserved-growth' ? last.time : recent.sampleStart ?? last.time - recent.lookbackMs;
-    if (!config.patternDays || !['predicted', 'reset-first', 'inactive', 'insufficient', 'recovery'].includes(recent.state) || last.reset - last.time > 7 * day || through <= cutoff) return recent;
+  function seasonalRates(points, last, cutoff, through, config, options) {
     const buckets = Array.from({length: 168}, () => new Map()), slots = options.slots || new Map(), format = formatter(config.timeZone);
     const slot = time => {
       const key = Math.floor(time / quarter);
@@ -74,8 +106,31 @@
       }
       return slots.get(key);
     };
-    let observedMs = 0, peak = points[0].value;
-    for (let i = 1; i < points.length; i++) {
+    // Only intervals entirely inside both windows may contribute to a reusable prefix.
+    const memo = options.patternPrefix;
+    const context = memo && JSON.stringify([config.timeZone, Math.max(points[0].time, cutoff), options.since, last.plan, last.mult]);
+    let observedMs = 0, peak = points[0].value, begin = 1;
+    let lo = 0, hi = points.length;
+    while (lo < hi) {const mid = (lo + hi) >>> 1; if (points[mid].time <= through) lo = mid + 1; else hi = mid;}
+    const checkpoint = Math.floor(lo / 256) * 256 - 1;
+    const canResume = saved => saved && saved.context === context && saved.end <= checkpoint &&
+      (saved.projectionPrefix && saved.projectionPrefix === options.projectionPrefix && saved.end < options.prefixLength ||
+       saved.rows?.every((point, i) => points[i] === point));
+    const saved = canResume(memo) ? memo : canResume(memo?.previous) ? memo.previous : undefined;
+    if (saved) {
+      begin = saved.end + 1; observedMs = saved.observedMs; peak = saved.peak;
+      for (let i = 0; i < buckets.length; i++) for (const [date, row] of saved.buckets[i]) buckets[i].set(date, {...row});
+    }
+    for (let i = begin; i < points.length; i++) {
+      // At this point all intervals through i-1 have been accounted for, including excluded intervals.
+      if (memo && i === checkpoint + 1 && begin <= checkpoint) {
+        if (memo.end !== undefined) {
+          const {previous, ...prior} = memo;
+          memo.previous = prior;
+        }
+        Object.assign(memo, {context, end:checkpoint, projectionPrefix:options.projectionPrefix, rows:options.projectionPrefix && checkpoint < options.prefixLength ? undefined : points.slice(0,i), observedMs, peak,
+          buckets:buckets.map(bucket => [...bucket].map(([date,row]) => [date,{...row}]))});
+      }
       const a = points[i - 1], b = points[i], dt = b.time - a.time;
       if (a.time >= through) break;
       const changed = resetEvent(b) || a.plan !== b.plan || a.mult !== b.mult;
@@ -115,12 +170,21 @@
       const weekday = rateOf(bucket);
       return finite(weekday) ? {rate: weekday, tier: 'weekday'} : finite(typeRates[dayType(i)]) ? {rate: typeRates[dayType(i)], tier: 'dayType'} : finite(hourRates[i % 24]) ? {rate: hourRates[i % 24], tier: 'hour'} : {rate: null, tier: null};
     });
-    const rates = tiers.map(p => p.rate), tierSlots = {weekday: 0, dayType: 0, hour: 0}, tierMatchedMs = {weekday: 0, dayType: 0, hour: 0};
+    const rates = tiers.map(p => p.rate), tierSlots = {weekday: 0, dayType: 0, hour: 0};
     for (const p of tiers) if (p.tier) tierSlots[p.tier]++;
     const qualifiedSlots = rates.filter(finite).length;
-    const historicalOnly = options.method === 'historical' || ['insufficient', 'recovery'].includes(recent.state);
     const pooled = new Map(); for (const bucket of buckets) merge(pooled, bucket);
-    const globalRate = rateOf(pooled);
+    return {rates, tiers, tierSlots, qualifiedSlots, observedMs, slot, globalRate:rateOf(pooled)};
+  }
+  function patternEstimate(points, recent, config, options) {
+    const last = points.at(-1), cutoff = last.time - config.patternDays * day, through = ['insufficient', 'recovery'].includes(recent.state) && recent.reason !== 'unobserved-growth' ? last.time : recent.sampleStart ?? last.time - recent.lookbackMs;
+    if (!config.patternDays || !['predicted', 'reset-first', 'inactive', 'insufficient', 'recovery'].includes(recent.state) || last.reset - last.time > 7 * day || through <= cutoff) return recent;
+    const ratesAtOrigin = options.ratesAtOrigin;
+    const ratesForWindow = ratesAtOrigin?.value || seasonalRates(points,last,cutoff,through,config,options);
+    if (ratesAtOrigin) ratesAtOrigin.value = ratesForWindow;
+    const {rates, tiers, tierSlots, qualifiedSlots, observedMs, slot, globalRate} = ratesForWindow;
+    const historicalOnly = options.method === 'historical' || ['insufficient', 'recovery'].includes(recent.state);
+    const tierMatchedMs = {weekday:0, dayType:0, hour:0};
     if (historicalOnly && (recent.netGrowth > 0 || recent.reason === 'unobserved-growth' || recent.state === 'recovery') && globalRate === 0) return recent;
     if (!qualifiedSlots) return recent;
     // 최근 평균이 불완전하면 실제 관측된 과거 패턴만 사용한다. 누락 시간은 휴식이 아니다.
@@ -149,6 +213,52 @@
       , pattern: {days: config.patternDays, timeZone: config.timeZone, weight: historicalOnly ? 1 : .5, qualifiedSlots, observedMs, matchedMs, policy: 'weekday-daytype-hour', tierSlots, tierMatchedMs}
     };
   }
+  function validActivity(points, last, since, visit) {
+    let peak = points[0]?.value;
+    for (let i = 1; i < points.length; i++) {
+      const a = points[i - 1], b = points[i], changed = resetEvent(b) || a.plan !== b.plan || a.mult !== b.mult;
+      const recovery = !changed && (finite(a.value) && a.value < peak || finite(b.value) && b.value < peak);
+      if (changed) peak = b.value;
+      else if (finite(b.value)) peak = finite(peak) ? Math.max(peak, b.value) : b.value;
+      if (b.continuous && finite(b.delta) && b.delta >= 0 && !b.estimatedDelta && !(b.recoveryExcluded > 0) &&
+          !recovery && !changed && finite(a.value) && a.value < 100 && b.time > a.time &&
+          a.plan === last.plan && a.mult === last.mult && !(finite(since) && a.time <= since)) visit(a,b);
+    }
+  }
+  function addActivity(cells, slot, a, b, start, stop) {
+    const dt = b.time - a.time, end = Math.min(b.time, stop);
+    for (let time = Math.max(a.time, start); time < end;) {
+      const key = Math.floor(time / quarter), calendar = slot(time), until = Math.min(calendar.end, end), duration = until - time;
+      let cell = cells.get(key);
+      if (!cell) cells.set(key, cell = {key, ms:0, consumed:0, segment:a.segment, conflict:false, ...calendar});
+      if (cell.segment !== a.segment) cell.conflict = true;
+      cell.ms += duration; cell.consumed += b.delta * duration / dt; time = until;
+    }
+  }
+  // The fitting job owns this index for one immutable provider/window. Only completed
+  // quarters enter a historical origin directly. Reintegrate its clipped edge intervals.
+  function indexedActivity(job, last, since, slot, cells, cutoff, through, recent) {
+    if (!job.cells) {
+      job.cells = new Map(); job.intervals = [];
+      validActivity(job.points, last, since, (a,b) => {
+        if (b.time <= job.from || a.time >= job.until) return;
+        job.intervals.push([a,b]);
+        addActivity(job.cells,slot,a,b,job.from,job.until);
+      });
+    }
+    const intervals = job.intervals;
+    const visit = (start, stop, callback) => {
+      let lo = 0, hi = intervals.length;
+      while (lo < hi) {const mid = (lo + hi) >>> 1; if (intervals[mid][1].time <= start) lo = mid + 1; else hi = mid;}
+      for (let i = lo; i < intervals.length && intervals[i][0].time < stop; i++) callback(...intervals[i]);
+    };
+    const first = Math.ceil(cutoff / quarter), end = Math.floor(through / quarter);
+    for (const [key, cell] of job.cells) if (key >= first && key < end) cells.set(key, cell);
+    const edge = (start, stop) => visit(start, stop, (a,b) => addActivity(cells,slot,a,b,start,stop));
+    if (first > end) edge(cutoff,through);
+    else {edge(cutoff, first * quarter); edge(end * quarter, through);}
+    visit(last.time - quarter,last.time,recent);
+  }
   function activityPattern(points, recent, config, options) {
     const last = points.at(-1), cutoff = last.time - config.patternDays * day, through = ['insufficient', 'recovery'].includes(recent.state) && recent.reason !== 'unobserved-growth' ? last.time : recent.sampleStart ?? last.time - recent.lookbackMs;
     if (!config.patternDays || !['predicted', 'reset-first', 'inactive', 'insufficient', 'recovery'].includes(recent.state) || last.reset - last.time > 7 * day || through <= cutoff) return recent;
@@ -161,29 +271,24 @@
       }
       return slots.get(key);
     };
-    let peak = points[0].value, recentMs = 0, recentUsed = 0;
-    for (let i = 1; i < points.length; i++) {
-      const a = points[i - 1], b = points[i], dt = b.time - a.time, changed = resetEvent(b) || a.plan !== b.plan || a.mult !== b.mult;
-      const recovery = !changed && (finite(a.value) && a.value < peak || finite(b.value) && b.value < peak);
-      if (changed) peak = b.value; else if (finite(b.value)) peak = finite(peak) ? Math.max(peak, b.value) : b.value;
-      if (!b.continuous || !finite(b.delta) || b.delta < 0 || b.estimatedDelta || b.recoveryExcluded > 0 || recovery || resetEvent(b) || !finite(a.value) || a.value >= 100 || dt <= 0 || a.plan !== last.plan || b.plan !== last.plan || a.mult !== last.mult || b.mult !== last.mult || finite(options.since) && a.time <= options.since) continue;
+    let recentMs = 0, recentUsed = 0;
+    const recentInterval = (a,b) => {
       const overlap = b.time - Math.max(a.time, last.time - quarter);
-      if (overlap > 0) {recentMs += overlap; recentUsed += b.delta * overlap / dt;}
-      let time = Math.max(a.time, cutoff), end = Math.min(b.time, through);
-      while (time < end) {
-        const key = Math.floor(time / quarter), calendar = slot(time), until = Math.min(calendar.end, end), duration = until - time;
-        let cell = cells.get(key);
-        if (!cell) {cell = {key, ms: 0, consumed: 0, segment: a.segment, conflict: false, ...calendar}; cells.set(key, cell);}
-        if (cell.segment !== a.segment) cell.conflict = true;
-        cell.ms += duration; cell.consumed += b.delta * duration / dt; time = until;
-      }
-    }
+      if (overlap > 0) {recentMs += overlap; recentUsed += b.delta * overlap / (b.time - a.time);}
+    };
+    if (options.activityJob) indexedActivity(options.activityJob,last,options.since,slot,cells,cutoff,through,recentInterval);
+    else validActivity(points,last,options.since,(a,b) => {
+      recentInterval(a,b);
+      addActivity(cells,slot,a,b,cutoff,through);
+    });
     for (const cell of Array.isArray(options.archiveCells) ? options.archiveCells : []) {
       const time = cell.key * quarter;
       if (time < cutoff || time + quarter > through || finite(options.since) && time <= options.since) continue;
       cells.set(cell.key, {...cell, ...slot(time), conflict: false});
     }
     const usable = [...cells.values()].filter(cell => cell.ms >= quarter * .75 && !cell.conflict).sort((a, b) => a.key - b.key);
+    if (!usable.some((cell, i) => i && !(usable[i-1].consumed > 0) &&
+        usable[i-1].key + 1 === cell.key && usable[i-1].segment === cell.segment)) return recent;
     const make = () => ({dates: new Set(), ms: 0, activeMs: 0, consumed: 0, aa: 0, ai: 0, ia: 0, ii: 0});
     const buckets = Array.from({length: 168}, make), types = Array.from({length: 48}, make), hours = Array.from({length: 24}, make), global = make();
     const dayType = index => ([0, 6].includes(Math.floor(index / 24)) ? 24 : 0) + index % 24;
@@ -237,6 +342,14 @@
     if (!points.length || options.method === 'recent' && !['insufficient', 'recovery'].includes(recent.state)) return recent;
     return options.method === 'activity' ? activityPattern(points, recent, settings(options), options) : patternEstimate(points, recent, settings(options), options);
   }
+  function calibrationEstimates(points, window, options) {
+    const config = settings(options), recent = recentEstimate(points,window,options);
+    const atOrigin = {...options, ratesAtOrigin:{}};
+    const seasonal = patternEstimate(points,recent,config,atOrigin);
+    const needsHistory = ['insufficient','recovery'].includes(recent.state);
+    const historical = needsHistory ? seasonal : patternEstimate(points,recent,config,{...atOrigin, method:'historical'});
+    return [seasonal, needsHistory ? seasonal : recent, historical, activityPattern(points,recent,config,options)];
+  }
   function accountStart(records, id, account, through) {
     let since = null;
     for (const row of records) if (row.provider === id && row.account !== account && row.time <= through && (since === null || row.time > since)) since = row.time;
@@ -262,10 +375,10 @@
     });
   }
   function provider(windows, options = {}) {
-    const shared = {...options, slots: new Map()};
+    const shared = {...options, slots: options.slots || new Map()};
     return Object.fromEntries(['five', 'week'].map(window => {
       const learned = options.learning?.[window], points = windows[window] || [], last = points.at(-1);
-      const value = estimate(points, window, {...shared, method: learned?.method, archiveCells: options.archiveCells?.[window]});
+      const value = estimate(points, window, {...shared, patternPrefix:options.patternPrefixes && (options.patternPrefixes[window] ||= {}), method: learned?.method, archiveCells: options.archiveCells?.[window]});
       // 흔들림을 누른 마지막 값과 화면의 원래 관측값을 구분해, 예상선이 실제 마지막 관측점에서 시작하게 한다.
       if (finite(last?.rawValue) && value.observedAt === last.time) value.observedValue = last.rawValue;
       return [window, learned ? {...value, calibration: {method: learned.method, samples: learned.samples, origins: learned.origins, dates: learned.dates, errors: learned.errors}} : value];
@@ -434,5 +547,5 @@
     }
     return lines;
   }
-  return {revision: 3, settings, estimate, accountStart, denoise, provider, present, remaining, summary, curve, baseline, cycleBreak, asOf, asOfRange, cubicBezier, easings};
+  return {revision: 3, settings, estimate, recentHistory, calibrationEstimates, accountStart, denoise, provider, present, remaining, summary, curve, baseline, cycleBreak, asOf, asOfRange, cubicBezier, easings};
 });

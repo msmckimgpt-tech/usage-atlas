@@ -32,9 +32,10 @@ function preview(records, {now = Date.now(), dark = false, capacities = [], coll
   const start = now - duration, width = 360, right = width - 10;
   // SVG 이미지 생성은 DOM 없이 수행하므로 11px 글자 폭을 보수적으로 계산한다.
   const measure = text => [...text].reduce((sum, char) => sum + (char.charCodeAt(0) > 127 ? 11 : char === ' ' ? 3.5 : 7), 0);
-  const history = records.filter(r => r.time <= now);
-  const convert = converter(conversion), bill = billing.enricher();
-  const projected = projection || project(history, capacities, maxGap, (...args) => {convert(...args); bill(...args);});
+  const projected = projection || (() => {
+    const convert = converter(conversion), bill = billing.enricher();
+    return project(records.filter(r => r.time <= now), capacities, maxGap, (...args) => {convert(...args); bill(...args);});
+  })();
   const providers = Object.keys(projected).filter(id => providerCatalog.enabled(id, projected[id], visibility)), names = Object.fromEntries(providers.map(id => [id, providerCatalog.previewName(id, projected[id]?.last?.label)]));
   // 모델 범례는 아래 표의 색 표식이 대신하므로 그래프 위에는 두지 않는다.
   const top = 12, height = 176;
@@ -67,7 +68,7 @@ function preview(records, {now = Date.now(), dark = false, capacities = [], coll
   if (creditBasis === 'billing') {text('금액 %', right, top - 5, 'end', ' data-billing-axis=""'); for (const value of [0, feeMaximum / 2, feeMaximum]) text(percent(value), right - 2, by(value) + 4, 'end', ' data-billing-tick=""');}
   const summaries = []; let visible = 0;
   for (const id of providers) {
-    const provider = projected[id], last = provider?.last?.time <= now ? provider.last : history.findLast(r => r.provider === id);
+    const provider = projected[id], last = provider?.last?.time <= now ? provider.last : records.findLast(r => r.provider === id && r.time <= now);
     const summary = {name: names[id], color: palette[id], marker: id === 'codex' ? 'circle' : 'diamond', used: {five: null, week: null}, five: '-', week: '-', resets: {five: '-', week: '-'}, status: collectors[id]?.message || '수집 대기', observed: last ? date.format(last.time) : '-'};
     if (last && now - last.time > staleAfterMs) summary.status += ' · 기록 지연';
     for (const w of ['five', 'week']) {

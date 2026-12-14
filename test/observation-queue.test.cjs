@@ -62,3 +62,52 @@ test('a full pending budget retains the fetched sample and pauses until recovery
   assert.equal(queue.status().memory, 1);
   assert.equal(await queue.ready(store), true); assert.equal((await store.read()).length, 2);
 }));
+
+test('recovery syncs readable history bytes again before clearing the observation journal', async () => temporary(async dir => {
+  const store = new Store(dir), queue = new ObservationQueue(dir), now = Date.now();
+  await queue.accept([sample(now)], store);
+  const original = fs.open;
+  let attempts = 0;
+  fs.open = async (file, flags, ...args) => {
+    const handle = await original(file, flags, ...args);
+    if (file === path.join(dir, 'history.jsonl') && ['a', 'r+'].includes(flags)) {
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        if (++attempts < 3) throw Object.assign(new Error('injected flush error'), {code:'EIO'});
+        await sync();
+      };
+    }
+    return handle;
+  };
+  try {
+    await assert.rejects(queue.accept([sample(now + 1)], store), {code:'EIO'});
+    const reopened = new ObservationQueue(dir);
+    assert.equal(await reopened.ready(store), false);
+    assert.ok((await fs.stat(queue.file)).size > 0);
+    assert.equal(await reopened.ready(store), true);
+    assert.equal((await fs.stat(queue.file)).size, 0);
+    assert.equal((await store.read()).length, 2);
+    assert.equal(attempts, 3);
+  } finally {fs.open = original;}
+}));
+
+test('a delayed directory barrier keeps receipts pending even after the file sync finishes', async t => temporary(async dir => {
+  if (process.platform === 'win32') return t.skip('Directory fsync is POSIX-only');
+  const queue = new ObservationQueue(dir), store = new Store(dir);
+  await queue.accept([sample(Date.now() - 1000)], store);
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers(), original = fs.open;
+  t.mock.method(fs, 'open', async (...args) => {
+    const handle = await original(...args);
+    if (args[0] === dir) {
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => {entered.resolve(); await resume.promise; await sync();};
+    }
+    return handle;
+  });
+  const commit = t.mock.method(store, 'commit');
+  const operation = queue.accept([sample(Date.now())], store);
+  try {await entered.promise; assert.equal(commit.mock.callCount(), 0);}
+  finally {resume.resolve();}
+  await operation;
+  assert.equal(commit.mock.callCount(), 1);
+}));

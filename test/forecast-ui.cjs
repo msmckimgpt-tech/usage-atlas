@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 const {chromium, browserOptions} = require('./browser.cjs');
+const moveToSvgPoint = require('./precision-pointer.cjs');
 const {project, hash} = require('../src/core.cjs');
 const {converter} = require('../src/credit-conversion.cjs');
 const {preview} = require('../src/hover.cjs');
@@ -49,7 +50,7 @@ const doc = '<!doctype html><html lang="ko"><head><meta charset="utf-8"><style>'
     report.cases.push('four actual native quota deadlines, compact hover, keyboard focus and escape');
     const trend = page.locator('[data-forecast-trend="codex-five"]');
     const middle = await trend.evaluate(n => {const p = n.getPointAtLength(n.getTotalLength() / 2), q = new DOMPoint(p.x, p.y).matrixTransform(n.ownerSVGElement.getScreenCTM()); return {x: q.x, y: q.y};});
-    await page.mouse.move(middle.x, middle.y); await page.waitForSelector('#ua-tooltip[data-detail="forecast-trend"]:not([hidden])');
+    await moveToSvgPoint(page, middle); await page.waitForSelector('#ua-tooltip[data-detail="forecast-trend"]:not([hidden])');
     assert.match(await page.locator('#ua-tooltip').textContent(), /Codex.*5시간 구독 예측.*≈75%/);
     assert.equal(await page.locator('#ua-chart').getAttribute('data-highlight-series'), 'codex-five');
     await trend.focus(); await page.keyboard.press('Escape'); assert.notEqual(await page.locator('#ua-tooltip').getAttribute('hidden'), null);

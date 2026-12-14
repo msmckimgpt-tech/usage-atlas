@@ -4,6 +4,7 @@ const path = require('node:path');
 const assert = require('node:assert/strict');
 const {chromium, browserOptions} = require('./browser.cjs');
 const {project, hash} = require('../src/core.cjs');
+const viewUpdate = require('../media/view-update.js');
 const dir = path.resolve(__dirname, '..');
 const read = file => fs.readFileSync(path.join(dir, 'media', file), 'utf8');
 const now = Date.now();
@@ -29,7 +30,7 @@ const report = {
   , diagnostics: {enabled: true, summary: {samples: 3, lastMs: 8, meanMs: 9, p95Ms: 10, cpuMs: 4, rssMiB: 50, heapMiB: 10}, note: 'Usage Atlas 확장 호스트 프로세스 측정입니다.', events: [{time: now, stage: 'query', elapsedMs: 8, cpuMs: 4, rssMiB: 50, outcome: 'success'}]}
   , provenance: {catalogVersion: 'test-1', priceVerifiedAt: '2026-10-22', sources: [{title: '공식 가격표', url: 'https://example.test/pricing'}], notes: ['API 환산 추정액입니다.']}
 };
-const doc = initialState => `<!doctype html><html lang="ko"><head><meta charset="utf-8"><style>${read('style.css')}</style></head><body>${read('body.html')}<script>window.messages=[];window.savedState=${JSON.stringify(initialState ?? null).replace(/</g, '\\u003c')};window.acquireVsCodeApi=()=>({getState:()=>window.savedState,setState:value=>{window.savedState=value;},postMessage:value=>window.messages.push(value)});</script>${['d3.min.js', 'gaps.js', 'time-axis.js', 'amount-format.js', 'credit-series.js', 'chart-series.js', 'forecast.js', 'details.js', 'provider-visibility.js', 'app.js'].map(file => `<script>${read(file)}</script>`).join('')}</body></html>`;
+const doc = initialState => `<!doctype html><html lang="ko"><head><meta charset="utf-8"><style>${read('style.css')}</style></head><body>${read('body.html')}<script>window.messages=[];window.savedState=${JSON.stringify(initialState ?? null).replace(/</g, '\\u003c')};window.acquireVsCodeApi=()=>({getState:()=>window.savedState,setState:value=>{window.savedState=value;},postMessage:value=>window.messages.push(value)});</script>${['d3.min.js', 'gaps.js', 'time-axis.js', 'amount-format.js', 'credit-series.js', 'chart-series.js', 'forecast.js', 'details.js', 'provider-visibility.js', 'view-update.js', 'app.js'].map(file => `<script>${read(file)}</script>`).join('')}</body></html>`;
 (async () => {
   const browser = await chromium.launch(browserOptions);
   const errors = [], passed = [];
@@ -40,6 +41,8 @@ const doc = initialState => `<!doctype html><html lang="ko"><head><meta charset=
     const frame = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     const send = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
     const update = async extra => {await send({...model, ...extra}); await frame();};
+    // The host sends 'dataUpdate' since 0.3.40; the details dialog must still see settings carried in it.
+    const updateDelta = async extra => {await send(viewUpdate.updateFor({...model, ...extra}, null, null, null)); await frame();};
     const messages = () => page.evaluate(() => window.messages.filter(value => value.type !== 'ready'));
     const last = async () => (await messages()).at(-1);
     const reply = async (value = report, requestId) => {await send({type: 'details', requestId: requestId || (await last()).requestId, data: value});};
@@ -161,6 +164,11 @@ const doc = initialState => `<!doctype html><html lang="ko"><head><meta charset=
     await reply({...report, diagnostics: {enabled: false}});
     await update({diagnosticsEnabled: true}); await reply(); assert.equal(await page.locator('#ua-details-diagnostics').isVisible(), true);
     await update({diagnosticsEnabled: false}); await reply({...report, diagnostics: {enabled: false}});
+    await updateDelta({diagnosticsEnabled: true}); await reply();
+    assert.equal(await page.locator('#ua-details-diagnostics').isVisible(), true, 'incremental model update re-enables diagnostics in an open dialog');
+    await updateDelta({diagnosticsEnabled: false});
+    assert.equal(await page.locator('#ua-details-diagnostics').isVisible(), false, 'incremental model update hides diagnostics in an open dialog');
+    await reply({...report, diagnostics: {enabled: false}});
     passed.push('keyboard activation, stale result/error guard, all filters, sorting, tabs, focus trap, refresh focus, diagnostics isolation');
     assert.equal(await page.locator('#ua-exclude-commit').isDisabled(), true);
     await page.locator('#ua-exclude-reason').fill('시험 제외');

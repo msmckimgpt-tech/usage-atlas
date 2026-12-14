@@ -796,3 +796,115 @@ test('v3 loading yields between bounded reads while returning all canonical reco
   assert.ok(yielded > 1);
   assert.equal(reader.calls[0], reader._records.get(reader.calls[0].id).call);
 });
+
+test('background checkpoints coalesce scans during fsync and shutdown publishes the newest immutable snapshot', async t => {
+  const f = await fixture(t, {backgroundCheckpoint: true});
+  const writer = f.create();
+  const initial = await f.write('sessions/batch.jsonl', [codex('token_usage_record', {response_id: 'one', usage: usage()})]);
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  const open = fs.open;
+  let synchronizations = 0;
+  const hook = t.mock.method(fs, 'open', async (...args) => {
+    const handle = await open(...args);
+    if (String(args[0]).includes('.session-index-') && args[1] === 'wx' && String(args[0]).endsWith('.tmp')) {
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        if (++synchronizations === 1) { entered.resolve(); await resume.promise; }
+        await sync();
+      };
+    }
+    return handle;
+  });
+  let flush;
+  try {
+    const first = await f.until(writer, view => view.calls.length === 1);
+    assert.equal(first.coverage.codex.checkpointPending, true);
+    await entered.promise;
+    for (const id of ['two', 'three']) {
+      await fs.appendFile(initial, jsonl([codex('token_usage_record', {response_id: id, usage: usage()})]));
+      await f.until(writer, view => view.calls.length === (id === 'two' ? 2 : 3), {accounts: {codex: B}});
+    }
+    assert.equal(first.calls.length, 1);
+    assert.equal((await f.create().load()).calls.length, 0);
+    let flushed = false;
+    flush = writer.flushCheckpoint().then(() => { flushed = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(flushed, false);
+  } finally { resume.resolve(); }
+  await flush;
+  await writer.dispose();
+  hook.mock.restore();
+  assert.equal(synchronizations, 2);
+  const recovered = await f.create().load();
+  assert.equal(recovered.calls.length, 3);
+  assert.equal(recovered.coverage.codex.checkpointPending, false);
+  assert.ok(recovered.calls.every(call => call.account === A));
+});
+
+test('a deferred writer detects a newer checkpoint from another lock owner and rebases on that checkpoint', async t => {
+  const {Store} = require('../src/core.cjs');
+  const f = await fixture(t, {backgroundCheckpoint: true});
+  const slow = f.create(), winner = new SessionIndex({dir: f.dir});
+  const host = new Store(f.dir);
+  await f.write('sessions/shared.jsonl', [codex('token_usage_record', {response_id: 'shared', usage: usage()})]);
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  const persist = slow._persist.bind(slow);
+  const pause = t.mock.method(slow, '_persist', async snapshot => {
+    entered.resolve();
+    await resume.promise;
+    await persist(snapshot);
+  });
+  try {
+    await host.withLock(() => f.until(slow, view => view.calls.length === 1));
+    await entered.promise;
+    await host.withLock(() => f.until(winner, view => view.calls.length === 1, {accounts: {codex: B}}));
+  } finally { resume.resolve(); }
+  await slow._checkpointTask;
+  pause.mock.restore();
+  assert.equal(slow.snapshot().coverage.codex.cacheWriteFailed, true);
+  assert.equal((await f.create().load()).calls[0].account, B);
+  await f.write('sessions/new.jsonl', [codex('token_usage_record', {response_id: 'new', usage: usage()})]);
+  const rebased = await f.until(slow, view => view.calls.length === 2);
+  assert.deepEqual(rebased.calls.map(call => call.account).sort(), [A, B].sort());
+  await slow.dispose();
+  assert.equal((await f.create().load()).calls.length, 2);
+  await winner.dispose();
+});
+
+test('shutdown retains the newest losing generation when a different writer wins after source rotation', async t => {
+  const f = await fixture(t);
+  const slow = new SessionIndex({dir: f.dir, backgroundCheckpoint: true});
+  const winner = f.create();
+  const oldFile = await f.write('sessions/rotated.jsonl', [codex('token_usage_record', {response_id: 'first', usage: usage()})]);
+  const resumed = Promise.withResolvers();
+  const persist = slow._persist.bind(slow);
+  const pause = t.mock.method(slow, '_persist', async (...args) => { await resumed.promise; return persist(...args); });
+  try {
+    await f.until(slow, view => view.calls.length === 1);
+    await fs.appendFile(oldFile, jsonl([codex('token_usage_record', {response_id: 'second', usage: usage()})]));
+    await f.until(slow, view => view.calls.length === 2);
+    await fs.unlink(oldFile);
+    await f.write('sessions/winner.jsonl', [codex('token_usage_record', {response_id: 'winner', usage: usage()})]);
+    await f.until(winner, view => view.calls.length === 1, {accounts: {codex: B}});
+  } finally { resumed.resolve(); }
+  await assert.rejects(slow.flushCheckpoint(), {code:'ESTALE'});
+  await assert.rejects(slow.dispose(), /checkpoint retained in .*\.conflict\.json/);
+  pause.mock.restore();
+  const [name] = (await fs.readdir(f.dir)).filter(name => name.endsWith('.conflict.json'));
+  const saved = await checkpoint(path.join(f.dir, name));
+  assert.equal(saved.data.revision, slow.revision);
+  assert.deepEqual(saved.data.records.map(record => record.call.account), [A, A]);
+  assert.deepEqual((await f.create().load()).calls.map(call => call.account), [B]);
+});
+
+test('explicit checkpoint flush reports the filesystem error and retries the same revision after recovery', async t => {
+  const f = await fixture(t, {backgroundCheckpoint:true}), writer = f.create();
+  const persist = writer._persist.bind(writer);
+  const outage = t.mock.method(writer, '_persist', async () => {throw Object.assign(new Error('no space'), {code:'ENOSPC'});});
+  await f.write('sessions/explicit.jsonl', [codex('token_usage_record', {response_id:'one', usage:usage()})]);
+  await f.until(writer, view => view.calls.length === 1);
+  await assert.rejects(writer.flushCheckpoint(), {code:'ENOSPC'});
+  outage.mock.mockImplementation(persist);
+  await writer.flushCheckpoint();
+  assert.equal((await f.create().load()).calls.length, 1);
+});

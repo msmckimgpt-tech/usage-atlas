@@ -149,3 +149,18 @@ test('a reset-shortened recent window excludes only its actual samples from mult
   assert.ok(value.pattern); assert.equal(value.pattern.observedMs, 10 * hour); assert.equal(value.eta, now + 3.5 * hour);
   assert.equal(value.trajectory[0].time, now); assert.equal(value.trajectory[0].value, 50);
 });
+
+test('cached seasonal intervals track corrections, cutoff shifts, source retention and timezone changes', () => {
+  const minute = 60000;
+  const rows = Array.from({length:2100}, (_, i) => ({time:now+i*minute, value:(i%100)/2, plan:'pro', mult:1,
+    reset:now+(Math.floor(i/100)+1)*100*minute, delta:.5, continuous:true, ...(i%100===0?{event:{kind:'scheduled-reset'}}:{})}));
+  const patternPrefix = {};
+  function compare(points, options = {}) {
+    assert.deepEqual(forecast.estimate(points,'five',{...options,patternPrefix}), forecast.estimate(points,'five',options));
+  }
+  compare(rows.slice(0,1900)); assert.ok(patternPrefix.end >= 256);
+  compare(rows.slice(0,1950)); compare(rows);
+  const corrected=rows.slice();corrected[281]={...rows[281],delta:4};
+  compare(corrected);compare(corrected.slice(100),{patternDays:1});
+  compare(corrected.slice(100),{timeZone:'America/New_York',since:rows[159].time});
+});

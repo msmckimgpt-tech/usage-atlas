@@ -9,6 +9,7 @@ const crypto = require('node:crypto');
 const {performance} = require('node:perf_hooks');
 const {StringDecoder} = require('node:string_decoder');
 
+const diskStamp = stat => stat ? `${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.ino}` : null;
 const PROVIDERS = ['codex', 'claude'];
 const DAY = 86400000;
 const LIMITS = Object.freeze({
@@ -153,6 +154,14 @@ function cleanContext(value = {}) {
     , pendingCompaction: v.pendingCompaction === true
     , pendingReset: v.pendingReset === true
   };
+}
+function initialContext(provider, fullPath) {
+  const parts = fullPath.split(/[\\/]/);
+  const child = parts.lastIndexOf('subagents');
+  const parent = child >= 1 ? identifier(parts[child - 1]) : null;
+  const base = path.basename(fullPath, '.jsonl');
+  const session = provider === 'claude' ? identifier(base) : identifier(base.match(/([a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})$/i)?.[1]);
+  return cleanContext({sessionId: session, parentSessionId: parent});
 }
 function cleanSource(raw) {
   if (!accountHash(raw.key) || !accountHash(raw.homeKey) || !PROVIDERS.includes(raw.provider)) throw new Error('cache source');
@@ -470,7 +479,7 @@ class LegacyEnvelope {
 
 /** Metadata only. Roots may be strings or arrays (including WSL/UNC paths); [] disables a provider. */
 class SessionIndex {
-  constructor({dir, retentionDays = 90, maxCalls = 50000} = {}) {
+  constructor({dir, retentionDays = 90, maxCalls = 50000, backgroundCheckpoint = false} = {}) {
     this.dir = dir || path.join(os.homedir(), '.usage-atlas', 'session-index');
     this.file = path.join(this.dir, 'session-index.json');
     this.retentionDays = Math.min(3650, Math.max(1, numeric(retentionDays) ?? 90));
@@ -492,6 +501,12 @@ class SessionIndex {
     this._diskStamp = null;
     this._loaded = false;
     this._writer = false;
+    this.backgroundCheckpoint = backgroundCheckpoint;
+    this._encodedRecords = new WeakMap();
+    this._pendingCheckpoint = null;
+    this._checkpointTask = null;
+    this._checkpointConflict = false;
+    this._durableRevision = 0;
     this._dirty = false;
     this._disposed = false;
     this._queue = Promise.resolve();
@@ -542,11 +557,12 @@ class SessionIndex {
     let stat;
     try { stat = await fs.stat(this.file, {bigint: true}); }
     catch (error) {
-      if (error.code !== 'ENOENT') this._cacheRecovered = true;
+      if (error.code === 'ENOENT') this._diskStamp = null;
+      else this._cacheRecovered = true;
       this._loaded = true;
       return;
     }
-    const signature = `${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.ino}`;
+    const signature = diskStamp(stat);
     if (this._loaded && signature === this._diskStamp) return;
     try {
       if (stat.size > LIMITS.cache) throw new Error('cache limit');
@@ -564,7 +580,7 @@ class SessionIndex {
       this._files = loaded.files;
       this._rebuildLookups();
       this._fileKeys = [...loaded.files.keys()];
-      this._revision = loaded.revision;
+      this._revision = this._durableRevision = loaded.revision;
       this._diskStamp = signature;
     } catch {
       // Retain the last valid reader snapshot; a fresh writer rebuilds from source files.
@@ -681,6 +697,14 @@ class SessionIndex {
   async scan({codexHome, claudeDir, accounts = {}, now = Date.now(), signal} = {}) {
     return await this._exclusive(async () => {
       abort(signal);
+      if (this._checkpointConflict) {
+        if (this.backgroundCheckpoint && this._pendingCheckpoint.revision !== this._checkpointConflict.revision) {
+          this._checkpointTask ||= this._keepConflict().catch(() => { this._cacheWriteFailed = true; })
+            .finally(() => { this._checkpointTask = null; });
+          return this.snapshot();
+        }
+        await this._rebaseCheckpoint();
+      }
       if (!this._loaded) await this._load();
       this._writer = true;
       this._now = numeric(now) ?? Date.now();
@@ -691,6 +715,7 @@ class SessionIndex {
         , entries: 0
         , files: 0
         , operations: 0
+        , checkedDirectories: new Set()
       };
       try {
         // Reach recent date directories before an old large file can spend the read budget.
@@ -698,39 +723,34 @@ class SessionIndex {
           abort(signal);
           await this._discover(budget);
         }
-        // Newly discovered files get a small fast lane, leaving most of the budget for the fair cursor.
-        for (let i = 0; i < 4 && this._urgentFiles.length && this._available(budget); i++) {
-          abort(signal);
-          const source = this._files.get(this._urgentFiles.pop());
-          if (source?.path && this._roots.get(source.homeKey)?.enabled) {
-            await this._read(source, budget, signal, 64 * 1024);
-            budget.files++;
-          }
-        }
+        let urgentSteps = 0;
         let fileSteps = 0;
         let directorySteps = 0;
-        const fileTarget = Math.min(this._fileKeys.length + LIMITS.files, LIMITS.files);
         while (this._available(budget)) {
           abort(signal);
           let work = false;
-          if (directorySteps < LIMITS.entries && this._directoryKeys.length) {
+          if (directorySteps < LIMITS.entries && budget.checkedDirectories.size < this._directoryKeys.length) {
             await this._discover(budget);
             work = true;
             directorySteps++;
           }
-          if (fileSteps < fileTarget && budget.files < LIMITS.files && this._fileKeys.length) {
-            const key = this._fileKeys[this._fileCursor++ % this._fileKeys.length];
+          // Read newly discovered files in this scan, while reserving most slots for the fair cursor.
+          const urgent = urgentSteps < 4 && this._urgentFiles.length > 0;
+          if ((urgent || fileSteps < this._fileKeys.length) && budget.files < LIMITS.files) {
+            let key;
+            if (urgent) { key = this._urgentFiles.pop(); urgentSteps++; }
+            else { key = this._fileKeys[this._fileCursor++ % this._fileKeys.length]; fileSteps++; }
             const source = this._files.get(key);
             if (source?.path && this._roots.get(source.homeKey)?.enabled) {
-              await this._read(source, budget, signal);
+              await this._read(source, budget, signal, urgent ? 64 * 1024 : LIMITS.bytes);
               budget.files++;
             }
-            fileSteps++;
             work = true;
           }
-          const filesDone = fileSteps >= fileTarget || budget.files >= LIMITS.files;
+          const filesDone = budget.files >= LIMITS.files ||
+            fileSteps >= this._fileKeys.length && (urgentSteps >= 4 || !this._urgentFiles.length);
           if (!work || directorySteps >= LIMITS.entries && filesDone) break;
-          if (directorySteps >= this._directoryKeys.length && !this._directoryKeys.some(key => this._directories.get(key)?.handle) && filesDone) break;
+          if (budget.checkedDirectories.size === this._directoryKeys.length && filesDone) break;
         }
         this._trim();
         this._lastWork = {
@@ -741,7 +761,13 @@ class SessionIndex {
         };
         if (this._dirty || this._needsMigration) {
           this._revision++;
-          await this._persist();
+          this._pendingCheckpoint = this._captureCheckpoint();
+          this._dirty = false;
+          this._needsMigration = false;
+        }
+        if (this._pendingCheckpoint) {
+          const pending = this._drainCheckpoints();
+          if (!this.backgroundCheckpoint) await pending;
         }
         this._lastWork.scanMs = performance.now() - budget.start;
         return this.snapshot();
@@ -795,33 +821,44 @@ class SessionIndex {
   async _discover(budget) {
     const key = this._directoryKeys[this._directoryCursor++ % this._directoryKeys.length];
     const directory = this._directories.get(key);
-    if (!directory || !this._roots.get(directory.homeKey)?.enabled) return false;
+    if (budget.checkedDirectories.has(key)) return false;
+    if (!directory || !this._roots.get(directory.homeKey)?.enabled) {
+      budget.checkedDirectories.add(key);
+      return false;
+    }
     budget.operations++;
     try {
       if (!directory.handle) {
         const stat = await fs.lstat(directory.path);
-        if (!stat.isDirectory() || stat.isSymbolicLink()) { directory.visited = true; return false; }
         const signature = `${stat.mtimeMs}:${stat.ctimeMs}:${stat.ino}`;
-        if (directory.visited && directory.stamp === signature) return false;
+        if (!stat.isDirectory() || stat.isSymbolicLink() || directory.visited && directory.stamp === signature) {
+          budget.checkedDirectories.add(key);
+          directory.visited = true;
+          return false;
+        }
         directory.stamp = signature;
         directory.handle = await fs.opendir(directory.path, {bufferSize: 16});
       }
-      const entry = await directory.handle.read();
-      budget.entries++;
-      if (!entry) {
-        await directory.handle.close();
-        directory.handle = null;
-        directory.visited = true;
-        return false;
+      for (let i = 0; i < 16 && this._available(budget); i++) {
+        const entry = await directory.handle.read();
+        budget.entries++;
+        if (!entry) {
+          await directory.handle.close();
+          directory.handle = null;
+          directory.visited = true;
+          budget.checkedDirectories.add(key);
+          break;
+        }
+        const fullPath = path.join(directory.path, entry.name);
+        if (entry.isDirectory()) this._addDirectory(fullPath, directory.homeKey, directory.provider);
+        if (entry.isFile() && entry.name.endsWith('.jsonl')) this._addFile(fullPath, directory);
       }
-      const fullPath = path.join(directory.path, entry.name);
-      if (entry.isDirectory()) this._addDirectory(fullPath, directory.homeKey, directory.provider);
-      if (entry.isFile() && entry.name.endsWith('.jsonl')) this._addFile(fullPath, directory);
       return true;
     } catch (error) {
       if (directory.handle) await directory.handle.close().catch(() => {});
       directory.handle = null;
       directory.visited = true;
+      budget.checkedDirectories.add(key);
       directory.unavailable = !['ENOENT', 'ENOTDIR'].includes(error.code);
       return false;
     }
@@ -837,11 +874,6 @@ class SessionIndex {
     }
     if (this._files.size >= LIMITS.sources) { this._limited = true; return; }
     const root = this._roots.get(directory.homeKey);
-    const parts = fullPath.split(/[\\/]/);
-    const child = parts.lastIndexOf('subagents');
-    const parent = child >= 1 ? identifier(parts[child - 1]) : null;
-    const base = path.basename(fullPath, '.jsonl');
-    const session = directory.provider === 'claude' ? identifier(base) : identifier(base.match(/([a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})$/i)?.[1]);
     this._files.set(key, {
         key
       , path: fullPath
@@ -864,7 +896,7 @@ class SessionIndex {
       , oversized: 0
       , rewrites: 0
       , pending: Buffer.alloc(0)
-      , ctx: cleanContext({sessionId: session, parentSessionId: parent})
+      , ctx: initialContext(directory.provider, fullPath)
     });
     this._fileKeys.push(key);
     this._urgentFiles.push(key);
@@ -882,8 +914,10 @@ class SessionIndex {
 
   _reset(source) {
     for (const [key, record] of this._records) {
-      record.sources = record.sources.filter(fileKey => fileKey !== source.key);
-      if (!record.sources.length) this._records.delete(key);
+      if (!record.sources.includes(source.key)) continue;
+      const sources = record.sources.filter(fileKey => fileKey !== source.key);
+      if (sources.length) this._records.set(key, {call: record.call, sources});
+      else this._records.delete(key);
     }
     this._callCache = null;
     const parts = source.path.split(/[\\/]/);
@@ -1276,12 +1310,15 @@ class SessionIndex {
     ctx.pendingCompaction = false;
     ctx.pendingReset = false;
     if (call.time !== null && call.time < this._now - this.retentionDays * DAY) return;
-    if (existing && !existing.sources.includes(source.key)) existing.sources.push(source.key);
-    const sources = existing?.sources.slice(-32) || [source.key];
+    const newSource = existing && !existing.sources.includes(source.key);
+    const sources = newSource ? [...existing.sources.slice(-31), source.key] : existing?.sources || [source.key];
     if (!prior || JSON.stringify(prior) !== JSON.stringify(call)) {
       this._records.delete(id);
       this._records.set(id, {call, sources});
       this._callCache = null;
+      this._dirty = true;
+    } else if (newSource) {
+      this._records.set(id, {call: prior, sources});
       this._dirty = true;
     }
     this._rememberMessage(call);
@@ -1321,75 +1358,194 @@ class SessionIndex {
     }
   }
 
-  async _persist() {
-    const revision = this._revision;
+  _captureCheckpoint() {
+    // Calls are frozen and record/source lists use copy-on-write. Only mutable cursors need copies.
+    const files = Array.from(this._files.values(), source => ({
+        key: source.key
+      , homeKey: source.homeKey
+      , provider: source.provider
+      , account: source.account
+      , accountSource: source.accountSource
+      , offset: source.offset
+      , line: source.line
+      , headHash: source.headHash
+      , headLength: source.headLength
+      , tailHash: source.tailHash
+      , tailLength: source.tailLength
+      , size: source.size
+      , mtime: source.mtime
+      , ctime: source.ctime
+      , ino: source.ino
+      , dev: source.dev
+      , skip: source.skip
+      , malformed: source.malformed
+      , oversized: source.oversized
+      , rewrites: source.rewrites
+      , streamId: identifier(source.streamId)
+      , ctx: cleanContext(source.ctx)
+    }));
+    return {revision: this._revision, files, records: Array.from(this._records.values())};
+  }
+
+  _drainCheckpoints() {
+    if (this._checkpointTask) return this._checkpointTask;
+    this._checkpointTask = (async () => {
+      while (this._pendingCheckpoint && !this._checkpointConflict) {
+        const checkpoint = this._pendingCheckpoint;
+        this._pendingCheckpoint = null;
+        try {
+          await this._persist(checkpoint);
+          this._durableRevision = checkpoint.revision;
+          this._checkpointError = null;
+          this._cacheWriteFailed = false;
+        } catch (error) {
+          this._checkpointError = error;
+          this._checkpointConflict = error.conflict || false;
+          if (error.conflict) this._lastConflictFile = path.basename(error.conflict.file);
+          this._cacheWriteFailed = true;
+          this._pendingCheckpoint ||= checkpoint;
+          break;
+        }
+      }
+    })().finally(() => { this._checkpointTask = null; });
+    return this._checkpointTask;
+  }
+
+  async flushCheckpoint() {
+    return this._exclusive(async () => {
+      if (this._checkpointTask) await this._checkpointTask;
+      if (this._pendingCheckpoint && !this._checkpointConflict) await this._drainCheckpoints();
+      if (this._checkpointConflict) {
+        await this._keepConflict();
+        throw Object.assign(new Error('Concurrent session checkpoint retained in ' + this._lastConflictFile), {code:'ESTALE'});
+      }
+      if (this._pendingCheckpoint) throw this._checkpointError;
+    });
+  }
+
+  async _keepConflict() {
+    const conflict = this._checkpointConflict;
+    if (this._pendingCheckpoint && conflict.revision !== this._pendingCheckpoint.revision) {
+      await this._persist(this._pendingCheckpoint, conflict.file);
+      conflict.revision = this._pendingCheckpoint.revision;
+    }
+  }
+
+  async _rebaseCheckpoint() {
+    await this._keepConflict();
+    // Another process published first. Reopen its cursors and rediscover live paths.
+    const localFiles = this._files;
+    this._writer = false;
+    this._loaded = false;
+    await this._load();
+    if (localFiles === this._files) {
+      // A deleted or corrupt replacement has no valid cursors. Retry from the last valid snapshot.
+      this._checkpointConflict = false;
+      this._dirty = true;
+      return;
+    }
+    const unpublished = [...localFiles].filter(([key]) => !this._files.has(key));
+    for (const [key, source] of unpublished) {
+      if (this._files.size >= LIMITS.sources) { this._limited = true; break; }
+      // Start at byte zero with the first observed account even if the login has since changed.
+      const recovered = cleanSource({key, homeKey: source.homeKey, provider: source.provider,
+        account: source.account, accountSource: source.accountSource});
+      if (source.path) recovered.ctx = initialContext(source.provider, source.path);
+      this._files.set(key, recovered);
+    }
+    this._fileKeys = [...this._files.keys()];
+    this._urgentFiles = [];
+    for (const directory of this._directories.values()) {
+      await directory.handle?.close().catch(() => {});
+    }
+    this._directories.clear();
+    this._directoryKeys = [];
+    this._fileCursor = this._directoryCursor = 0;
+    this._pendingCheckpoint = null;
+    this._checkpointConflict = false;
+    this._dirty = unpublished.length > 0;
+  }
+
+  async _syncCheckpointDirectory() {
+    await require('./core.cjs').syncDirectory(this.dir);
+  }
+
+  async _persist({revision, files, records}, recoveryFile) {
     const temp = path.join(this.dir, `.session-index-${process.pid}-${crypto.randomBytes(6).toString('hex')}.tmp`);
     try {
       await fs.mkdir(this.dir, {recursive: true});
       const handle = await fs.open(temp, 'wx', 0o600);
       try {
         // Keep one small encoded batch in memory; each write yields to the event loop.
-        // Checkpoint every changed scan so account bindings and cursors stay crash consistent.
         const checksum = crypto.createHash('sha256');
         let parts = [];
         let batchBytes = 0;
         let totalBytes = 0;
-        const flush = async () => {
-          if (!parts.length) return;
-          const chunk = parts.join('');
-          totalBytes += batchBytes;
-          if (totalBytes + 128 > LIMITS.cache) throw new Error('cache limit');
-          checksum.update(chunk);
-          await handle.writeFile(chunk);
-          parts = [];
-          batchBytes = 0;
-        };
-        const append = async text => {
+        const append = text => {
           parts.push(text);
-          batchBytes += Buffer.byteLength(text);
-          if (batchBytes >= LIMITS.chunk) await flush();
+          const length = Buffer.byteLength(text);
+          batchBytes += length; totalBytes += length;
+          if (totalBytes + 128 > LIMITS.cache) throw new Error('cache limit');
         };
-        await append(JSON.stringify({version: 3, revision, calls: this._records.size, files: this._files.size}) + '\n');
-        for (const source of this._files.values()) {
-          await append(JSON.stringify({kind: 'file', value: {
-              key: source.key
-            , homeKey: source.homeKey
-            , provider: source.provider
-            , account: source.account
-            , accountSource: source.accountSource
-            , offset: source.offset
-            , line: source.line
-            , headHash: source.headHash
-            , headLength: source.headLength
-            , tailHash: source.tailHash
-            , tailLength: source.tailLength
-            , size: source.size
-            , mtime: source.mtime
-            , ctime: source.ctime
-            , ino: source.ino
-            , dev: source.dev
-            , skip: source.skip
-            , malformed: source.malformed
-            , oversized: source.oversized
-            , rewrites: source.rewrites
-            , streamId: identifier(source.streamId)
-            , ctx: cleanContext(source.ctx)
-          }}) + '\n');
+        const flush = async last => {
+          const chunk = parts.join('');
+          checksum.update(chunk);
+          const footer = last ? JSON.stringify({kind:'checksum', checksum:checksum.digest('hex')}) + '\n' : '';
+          await handle.writeFile(chunk + footer);
+          parts = []; batchBytes = 0;
+        };
+        append(JSON.stringify({version:3, revision, calls:records.length, files:files.length}) + '\n');
+        for (const source of files) {
+          append(JSON.stringify({kind:'file', value:source}) + '\n');
+          if (batchBytes >= 512 * 1024) await flush(false);
         }
-        for (const record of this._records.values()) await append(JSON.stringify({kind: 'call', value: record}) + '\n');
-        await flush();
-        await handle.writeFile(JSON.stringify({kind: 'checksum', checksum: checksum.digest('hex')}) + '\n');
+        for (const record of records) {
+          let line = records.length <= 2048 && this._encodedRecords.get(record);
+          if (!line) {
+            line = JSON.stringify({kind:'call', value:record}) + '\n';
+            if (records.length <= 2048) this._encodedRecords.set(record, line);
+          }
+          append(line);
+          if (batchBytes >= 512 * 1024) await flush(false);
+        }
+        await flush(true);
         await handle.sync();
       } finally { await handle.close(); }
-      await fs.rename(temp, this.file);
-      const stat = await fs.stat(this.file);
-      this._diskStamp = `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.ino}`;
-      this._revision = revision;
-      this._dirty = false;
-      this._cacheWriteFailed = false;
-      this._needsMigration = false;
-    } catch {
-      this._cacheWriteFailed = true;
+      if (recoveryFile) {
+        await fs.rename(temp, recoveryFile);
+        await this._syncCheckpointDirectory();
+        return;
+      }
+      // Serialize compare-and-rename across windows, independently of the host's collection lock.
+      const {Store} = require('./core.cjs');
+      this._commitLock ||= new Store(path.join(this.dir, '.session-index-checkpoint'));
+      const commit = async () => {
+        const stat = await fs.stat(this.file, {bigint: true}).catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+          return null;
+        });
+        if (diskStamp(stat) !== this._diskStamp) {
+          // Keep the losing writer's sanitized calls and bindings even if the JSONL files rotated.
+          const file = temp.slice(0, -4) + '.conflict.json';
+          await fs.rename(temp, file);
+          throw Object.assign(new Error('Session checkpoint changed during scan'), {conflict: {file, revision}});
+        }
+        await fs.rename(temp, this.file);
+        this._diskStamp = diskStamp(await fs.stat(this.file, {bigint: true}));
+        await this._syncCheckpointDirectory();
+        return true;
+      };
+      for (let attempt = 0; attempt < 5; attempt++) {
+        if (await this._commitLock.withLock(commit)) return;
+        await new Promise(resolve => setTimeout(resolve, 10 * (attempt + 1)));
+      }
+      throw new Error('Session checkpoint writer busy');
+    } catch (error) {
+      if (error.conflict) {
+        try { await this._syncCheckpointDirectory(); }
+        catch { error.conflict.revision = null; }
+      }
+      throw error;
     } finally { await fs.unlink(temp).catch(() => {}); }
   }
 
@@ -1445,6 +1601,8 @@ class SessionIndex {
         , limited: this._limited
         , cacheRecovered: this._cacheRecovered
         , cacheWriteFailed: this._cacheWriteFailed
+        , checkpointPending: this._revision > this._durableRevision
+        , ...(this._lastConflictFile ? {checkpointConflictFile: this._lastConflictFile} : {})
         , notes: [
             ...(switchedFiles ? ['account-switch-existing-file-bindings-preserved'] : [])
           , ...(files.some(source => source.accountSource === 'local-root-assumption') ? ['account-assumed-at-first-file-observation'] : [])
@@ -1460,11 +1618,17 @@ class SessionIndex {
   async dispose() {
     await this._queue;
     this._disposed = true;
+    if (this._checkpointTask) await this._checkpointTask;
+    if (this._pendingCheckpoint && !this._checkpointConflict) await this._drainCheckpoints();
     for (const directory of this._directories.values()) {
       if (directory.handle) await directory.handle.close().catch(() => {});
       directory.handle = null;
     }
     for (const source of this._files.values()) source.pending = Buffer.alloc(0);
+    if (this._checkpointConflict) {
+      await this._keepConflict();
+      if (this.backgroundCheckpoint) throw new Error('Concurrent session checkpoint retained in ' + path.basename(this._checkpointConflict.file));
+    } else if (this.backgroundCheckpoint && this._pendingCheckpoint) throw new Error('Session checkpoint could not be saved');
   }
 }
 

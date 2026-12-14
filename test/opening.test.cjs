@@ -40,13 +40,20 @@ async function harness(t, options = {}) {
     }
   };
   class Store {constructor() {this.dir = dir; this.archive = optionsHarness.archive;} async read() {return records;} async withLock(fn) {return fn();} async commit(additions) {records = [...records, ...additions].sort((a, b) => a.time - b.time); return records;}}
+  let StoreClass = Store;
+  if (options.diskHistory) {
+    await new core.Store(dir).append(records);
+    StoreClass = class extends core.Store {
+      constructor(...args) { super(...args); this.archive = options.archive; }
+    };
+  }
   const localRequire = createRequire(path.join(root, 'src', 'extension.cjs'));
-  const requireMock = name => name === 'vscode' ? vscode : name === './core.cjs' ? {...core, Store} : name === './adapters.cjs' ? adapters : name === './antigravity.cjs' && options.antigravity ? {dataDir: value => value, dispose() {}, collect: async (...args) => {calls.push('antigravity'); return options.antigravity(...args);}} : name === './hover.cjs' ? {summaryTable: localRequire('./hover.cjs').summaryTable, preview: (records, options) => {previewOptions.push(options); return optionsHarness.realPreview ? localRequire('./hover.cjs').preview(records, options) : {svg: '<svg/>', summaries: []};}} : localRequire(name);
+  const requireMock = name => name === 'vscode' ? vscode : name === './core.cjs' ? {...core, Store:StoreClass} : name === './adapters.cjs' ? adapters : name === './antigravity.cjs' && options.antigravity ? {dataDir: value => value, dispose() {}, collect: async (...args) => {calls.push('antigravity'); return options.antigravity(...args);}} : name === './hover.cjs' ? {summaryTable: localRequire('./hover.cjs').summaryTable, preview: (records, options) => {previewOptions.push(options); return optionsHarness.realPreview ? localRequire('./hover.cjs').preview(records, options) : {svg: '<svg/>', summaries: []};}} : localRequire(name);
   const mod = {exports: {}};
-  vm.runInNewContext(`(function(require,module,exports){${await fs.readFile(path.join(root, 'src', 'extension.cjs'), 'utf8')}\n})`, {AbortController, process, Buffer, setTimeout: () => 1, clearTimeout() {}})(requireMock, mod, mod.exports);
+  vm.runInNewContext(`(function(require,module,exports){${await fs.readFile(path.join(root, 'src', 'extension.cjs'), 'utf8')}\n})`, {AbortController, process, Buffer, setTimeout: () => 1, clearTimeout() {}, ...(options.timer ? {setTimeout:options.timer} : {})})(requireMock, mod, mod.exports);
   const api = await mod.exports.activate({globalStorageUri: {fsPath: dir}, extensionUri: {fsPath: root}, extensionPath: root, extension: {id: 'local-tools.usage-atlas', packageJSON: require('../package.json')}, subscriptions: []});
   t.after(async () => {
-    release(); mod.exports.deactivate();
+    release(); await mod.exports.deactivate();
     if (path.dirname(path.resolve(dir)) !== path.resolve(os.tmpdir()) || !path.basename(dir).startsWith('usage-atlas-opening-')) throw Error('Unsafe cleanup');
     await fs.rm(dir, {recursive: true, force: true, maxRetries: 3, retryDelay: 50});
   });
@@ -488,4 +495,144 @@ test('same-provider detail filter refresh keeps an open conversation reader aliv
   assert.ok(h.api.conversationStatus().sources > 0, 'same-provider detail refresh preserves open conversation reader');
   await panel.receive({type: 'details', requestId: 'det-other', provider: 'claude', window: 'week', time: now - 10000, start: now - 60000, end: now, filters: {}});
   assert.equal(h.api.conversationStatus().sources, 0, 'switching provider releases previous conversation reader');
+});
+
+test('maintenance retries at release of its own collector lock even while webview delivery is blocked', {timeout:60000}, async t => {
+  const h = await harness(t, {diskHistory:true, settings:{forecastEnabled:false}});
+  await h.open();
+  const panel = h.panels[0];
+  await panel.receive({type:'ready'});
+  const delivered = Promise.withResolvers(), releaseView = Promise.withResolvers();
+  t.signal.addEventListener('abort', () => {h.release(); releaseView.resolve();}, {once:true});
+  const send = panel.webview.postMessage.bind(panel.webview);
+  panel.webview.postMessage = async packet => {
+    if (packet.type === 'data') {delivered.resolve(); await releaseView.promise;}
+    return send(packet);
+  };
+  const acquired = Promise.withResolvers(), busy = Promise.withResolvers(), scanned = Promise.withResolvers();
+  const withLock = core.Store.prototype.withLock;
+  t.mock.method(core.Store.prototype, 'withLock', async function(fn) {
+    if (this.dir !== h.api.storagePath) return withLock.call(this,fn);
+    const result = await withLock.call(this, () => {acquired.resolve(); return fn();});
+    if (result === null) busy.resolve();
+    return result;
+  });
+  t.mock.method(require('../src/session-index.cjs').SessionIndex.prototype, 'scan', async function() {
+    scanned.resolve();
+    return this.snapshot();
+  });
+  const collection = h.api.refresh();
+  let analysis;
+  try {
+    await acquired.promise;
+    analysis = h.api.maintainAnalysis();
+    await busy.promise;
+    h.release();
+    assert.equal(await Promise.race([scanned.promise.then(() => 'scanned'), analysis.then(() => 'skipped')]), 'scanned');
+    await delivered.promise;
+  } finally {
+    h.release(); releaseView.resolve();
+    await Promise.all([analysis, collection]);
+  }
+});
+
+for (const fail of [false, true]) test('observation preview stays outside confirmed history until journal sync ' + (fail ? 'fails' : 'succeeds'), async t => {
+  const archiveCalls = [];
+  const h = await harness(t, {diskHistory:true, archive:{
+    async append(rows) { archiveCalls.push(...rows); }, async release() {}, async dispose() {}
+  }});
+  const old = h.api.snapshot().data.codex.last;
+  await h.open();
+  const panel = h.panels[0];
+  await panel.receive({type:'ready', observations:true});
+  const file = path.join(h.api.storagePath, 'pending-observations.jsonl');
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  const open = fs.open;
+  t.mock.method(fs, 'open', async (...args) => {
+    const handle = await open(...args);
+    if (args[0] === file && args[1] === 'a') {
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        entered.resolve();
+        await resume.promise;
+        if (fail) throw Object.assign(new Error('journal sync failed'), {code:'EIO'});
+        await sync();
+      };
+    }
+    return handle;
+  });
+  const collecting = h.api.refresh();
+  h.release();
+  try {
+    await entered.promise;
+    const preview = panel.messages.filter(message => message.type === 'observationPreview').at(-1);
+    assert.deepEqual(Array.from(preview.rows, row => row.provider).sort(), ['claude','codex']);
+    assert.equal(preview.rows.find(row => row.provider === 'codex').windows.week.used, 31);
+    assert.equal(h.api.snapshot().data.codex.last.time, old.time);
+    assert.ok(archiveCalls.every(row => row.time <= old.time));
+    const stored = await fs.readFile(path.join(h.api.storagePath, 'history.jsonl'), 'utf8');
+    assert.ok(stored.trim().split('\n').map(line => JSON.parse(line)).every(row => row.time <= old.time));
+    assert.equal(h.api.forecastLearningStatus().model, undefined);
+    await h.open();
+    assert.equal(h.api.snapshot().data.codex.last.time, old.time);
+  } finally { resume.resolve(); }
+  await collecting;
+  const confirmed = h.api.snapshot();
+  assert.equal(confirmed.observationPreview.rows.length, 0);
+  assert.equal(confirmed.data.codex.last.windows.week.used, fail ? old.windows.week.used : 31);
+  if (fail) {
+    assert.equal(confirmed.observationPreview.errors.codex, '저장 재시도 대기');
+    assert.ok(h.api.pendingStatus().pending > 0);
+    assert.ok(archiveCalls.every(row => row.time <= old.time));
+  } else {
+    assert.equal(h.api.pendingStatus().pending, 0);
+    assert.ok(archiveCalls.some(row => row.time === old.time + 1));
+  }
+});
+
+test('a reserved forecast installs after a new projection of equivalent observations', {timeout:20000}, async t => {
+  const end = Date.now() - 60000, timers = new Map();
+  const records = Array.from({length:300}, (_,i) => ({
+    v:1, provider:'codex', account:core.hash('forecast-reservation'), plan:'test', time:end-(300-i)*60000,
+    windows:{five:{used:i/4,reset:end+18000000}, week:{used:i/4,reset:end+604800000}}
+  }));
+  const learning = require('../src/forecast-learning.cjs');
+  const fit = learning.fitWorker;
+  const fitted = Promise.withResolvers();
+  t.mock.method(learning,'fitWorker',async (...args) => {
+    const model = await fit(...args);
+    fitted.resolve(model);
+    return model;
+  });
+  const h = await harness(t,{records,timer(fn,delay){timers.set(delay,fn);return 1;}});
+  timers.get(1000)();
+  assert.ok(await fitted.promise);
+  await new Promise(resolve => setImmediate(resolve));
+  await h.api.maintainAnalysis(true, () => {});
+  const saved = JSON.parse(await fs.readFile(path.join(h.api.storagePath,'metadata.json'),'utf8'));
+  assert.ok(saved.forecastFitKey);
+  h.replaceStored(records.slice());
+  await h.open(); await h.api.maintainForecast();
+  assert.equal(h.api.forecastLearningStatus().model?.key,saved.forecastFitKey);
+});
+
+for (const boundary of ['fit','write']) test('disabling forecasting during '+boundary+' prevents installation', async t => {
+  const h = await harness(t);
+  let reached = false;
+  const disable = () => {h.settings.forecastEnabled = false; reached = true;};
+  if (boundary === 'fit') {
+    const learning = require('../src/forecast-learning.cjs'), fit = learning.fitWorker;
+    t.mock.method(learning,'fitWorker',async (...args) => {const model = await fit(...args); disable(); return model;});
+  } else {
+    const write = fs.writeFile;
+    t.mock.method(fs,'writeFile',async (file,...args) => {
+      const result = await write(file,...args);
+      if (String(file).endsWith('forecast-learning.json.'+process.pid+'.tmp')) disable();
+      return result;
+    });
+  }
+  await h.api.maintainForecast();
+  assert.equal(reached,true);
+  assert.equal(h.api.forecastLearningStatus().model,undefined);
+  await assert.rejects(fs.stat(path.join(h.api.storagePath,'forecast-learning.json')),{code:'ENOENT'});
 });

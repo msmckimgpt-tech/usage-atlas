@@ -19,22 +19,51 @@ function sourceKey(records, capacities = [], exclusions = []) {
   return value.digest('hex');
 }
 function scopeKey(capacities = [], exclusions = []) {return hash([catalog.version, TIMING, 'Standard', PAID_RATIO_POLICY, capacities, exclusions]);}
-function sourceProof(records) {
-  const bytes = Buffer.alloc(records.length * 32);
-  for (let i = 0; i < records.length; i++) crypto.createHash('sha256').update(JSON.stringify(records[i])).digest().copy(bytes, i * 32);
-  return {first: records[0]?.time ?? null, last: records.at(-1)?.time ?? null, rows: bytes.toString('base64')};
+function warmEvidence(scope, count) {
+  return {scope, digest:crypto.createHash('sha256').update(scope), bytes:Buffer.alloc(count * 32), count:0};
+}
+function extendEvidence(state, rows) {
+  for (const row of rows) {
+    const json = JSON.stringify(row);
+    state.digest.update(json).update('\n');
+    crypto.createHash('sha256').update(json).digest().copy(state.bytes, state.count++ * 32);
+  }
+}
+function sourceEvidence(records, scope, prefix) {
+  const state = warmEvidence(scope, records.length);
+  if (prefix?.scope === scope && prefix.count <= records.length) {
+    state.count = prefix.count;
+    state.digest = prefix.digest.copy();
+    prefix.bytes.copy(state.bytes, 0, 0, prefix.count * 32);
+  }
+  extendEvidence(state, state.count ? records.slice(state.count) : records);
+  return {inputKey: state.digest.digest('hex'), sourceProof: {first: records[0]?.time ?? null, last: records.at(-1)?.time ?? null, rows: state.bytes.toString('base64')}};
 }
 function validProof(proof, count) {
   return proof && (count === 0 ? proof.first === null && proof.last === null : finite(proof.first) && finite(proof.last) && proof.first <= proof.last) && typeof proof.rows === 'string' && proof.rows.length === 4 * Math.ceil(count * 32 / 3) && Buffer.from(proof.rows, 'base64').length === count * 32;
 }
-function matchesConversionSource(model, records, capacities = [], exclusions = []) {
+function matchesConversionSource(model, records, capacities = [], exclusions = [], memo) {
   if (model.scopeKey !== scopeKey(capacities, exclusions)) return false;
   const proof = model.sourceProof;
-  if ((!proof || records[0]?.time <= proof.first) && model.recordCount <= records.length && sourceKey(records.slice(0, model.recordCount), capacities, exclusions) === model.inputKey) return true;
-  if (!validProof(proof, model.recordCount) || !records.length || records[0].time < proof.first || records[0].time > proof.last) return false;
-  const bytes = Buffer.from(proof.rows, 'base64'), first = crypto.createHash('sha256').update(JSON.stringify(records[0])).digest();
-  let offset = bytes.indexOf(first);
-  while (offset >= 0 && offset % 32) offset = bytes.indexOf(first, offset + 1);
+  if ((!proof || records[0]?.time <= proof.first) && model.recordCount <= records.length) {
+    let prefix = memo?.prefix;
+    if (prefix?.model !== model) {
+      prefix = {model, count:model.recordCount, matches:sourceKey(records.slice(0, model.recordCount), capacities, exclusions) === model.inputKey};
+      if (memo) memo.prefix = prefix;
+    }
+    if (prefix.matches) return true;
+  }
+  if (!proof || !records.length || records[0].time < proof.first || records[0].time > proof.last) return false;
+  let lookup = memo?.lookup;
+  if (!lookup || lookup.model !== model || lookup.row !== records[0]) {
+    if (!validProof(proof, model.recordCount)) return false;
+    const bytes = Buffer.from(proof.rows, 'base64'), first = crypto.createHash('sha256').update(JSON.stringify(records[0])).digest();
+    let offset = bytes.indexOf(first);
+    while (offset >= 0 && offset % 32) offset = bytes.indexOf(first, offset + 1);
+    lookup = {bytes, offset, model, row:records[0]};
+    if (memo) memo.lookup = lookup;
+  }
+  const {bytes, offset} = lookup;
   if (offset < 0) return false;
   const overlap = model.recordCount - offset / 32;
   if (records.length < overlap || records.slice(overlap).some(row => row.time < proof.last)) return false;
@@ -97,7 +126,7 @@ function matchGroups(rows, intervals) {
   for (let i = 0; i < intervals.length; i++) {count += changes[i]; if (count) tainted.add(intervals[i].id);}
   return {groups, tainted};
 }
-function buildConversion({records = [], capacities = [], calls = [], exclusions = [], now = Date.now(), revision = 0} = {}) {
+function buildConversion({records = [], capacities = [], calls = [], exclusions = [], now = Date.now(), revision = 0} = {}, prefix) {
   const cohorts = [], debitWeights = [], paidThrough = {};
   let assumedDebitCount = 0, ratioOnlyDebitCount = 0;
   const seen = new Set();
@@ -110,8 +139,8 @@ function buildConversion({records = [], capacities = [], calls = [], exclusions 
     const mine = currentRecords(records, provider), account = mine.at(-1)?.account;
     if (!account || !mine.length) continue;
     const rows = unique.filter(row => row.provider === provider && row.account === account && (eventTime(row) ?? row.completedAt ?? row.time) >= mine[0].time).map(pricedCall);
-    const byTime = new Map(mine.map((row, i) => [row.time, {row, before: mine[i - 1]}]));
-    for (const window of ['five', 'week']) {
+    const byTime = rows.length ? new Map(mine.map((row, i) => [row.time, {row, before: mine[i - 1]}])) : null;
+    for (const window of rows.length ? ['five', 'week'] : []) {
       const quota = quotaData(mine, capacities, provider, account, window, mine[0].time, now + 1, now);
       const intervals = quota.intervals.filter(item => {
         const pair = byTime.get(item.end), before = pair?.before, after = pair?.row;
@@ -165,7 +194,7 @@ function buildConversion({records = [], capacities = [], calls = [], exclusions 
       if (positive(included) && positive(paid)) debitWeights.push([interval.id, included / paid]);
     }
   }
-  return {schema: 5, paidThrough, timingPolicy: TIMING, ratioOnlyDebitCount, assumedDebitCount, assumedMode: 'Standard', catalogVersion: catalog.version, scopeKey: scopeKey(capacities, exclusions), measuredAt: now, revision, inputKey: sourceKey(records, capacities, exclusions), recordCount: records.length, sourceProof: sourceProof(records), cohorts, debitWeights};
+  return {schema: 5, paidThrough, timingPolicy: TIMING, ratioOnlyDebitCount, assumedDebitCount, assumedMode: 'Standard', catalogVersion: catalog.version, scopeKey: scopeKey(capacities, exclusions), measuredAt: now, revision, ...sourceEvidence(records, scopeKey(capacities, exclusions), prefix), recordCount: records.length, cohorts, debitWeights};
 }
 function validConversion(value, key) {
   return value?.schema === 5 && !!value.paidThrough && typeof value.paidThrough === 'object' && !Array.isArray(value.paidThrough) && Object.entries(value.paidThrough).every(([provider, row]) => provider === 'codex' && /^[a-f0-9]{20}$/.test(row?.account || '') && finite(row?.time) && row.time >= 0 && row.time <= value.measuredAt) && value.timingPolicy === TIMING && Number.isSafeInteger(value.ratioOnlyDebitCount) && value.ratioOnlyDebitCount >= 0 && value.ratioOnlyDebitCount <= 120000 && Number.isSafeInteger(value.assumedDebitCount) && value.assumedDebitCount >= 0 && value.assumedDebitCount <= 120000 && value.assumedMode === 'Standard' && finite(value.measuredAt) && Number.isSafeInteger(value.recordCount) && value.recordCount >= 0 && value.recordCount <= 120000 && /^[a-f0-9]{64}$/.test(value.inputKey || '') && value.catalogVersion === catalog.version && value.scopeKey === key
@@ -175,7 +204,7 @@ function validConversion(value, key) {
 }
 function converter(model, options = {}) {
   const cohorts = new Map((model?.cohorts || []).map(row => [row.id, row]));
-  const weights = new Map(model?.debitWeights || []);
+  const weights = cohorts.size ? new Map(model?.debitWeights || []) : undefined;
   return (provider, mine, windows, ledger) => {
     for (const window of ['five', 'week']) {
       const key = provider + '/' + window, saved = options.states?.get(key);
@@ -183,7 +212,7 @@ function converter(model, options = {}) {
       const points = windows[window], currentMult = options.multipliers?.[provider] && Object.hasOwn(options.multipliers[provider], window) ? options.multipliers[provider][window] : points.at(-1)?.mult;
       for (let i = 0; i < mine.length; i++) {
         const row = mine[i], before = mine[i - 1] || saved?.previous, point = points[i], paid = ledger[i], credit = paid.credit;
-        const cohort = cohorts.get(cohortKey(provider, row.account, row.plan, point.mult, window));
+        const cohort = cohorts.size && cohorts.get(cohortKey(provider, row.account, row.plan, point.mult, window));
         const raw = paid.delta;
         const coverage = model?.paidThrough?.[provider];
         const standardPending = provider === 'codex' && positive(raw) && coverage?.account === row.account && row.time > coverage.time;
@@ -258,4 +287,4 @@ function callConverter(model, records, capacities, window) {
     return result;
   };
 }
-module.exports = {buildConversion, converter, callConverter, validConversion, scopeKey, sourceKey, matchesConversionSource};
+module.exports = {warmEvidence, extendEvidence, buildConversion, converter, callConverter, validConversion, scopeKey, sourceKey, matchesConversionSource};

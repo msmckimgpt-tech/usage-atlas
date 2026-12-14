@@ -27,6 +27,10 @@ class HistoryArchive {
       this.worker.postMessage({id, type, retentionDays: this.retentionDays, ...values, cancel: cancel.buffer});
     });
   }
+  appendSeeded(stamp, records) {
+    if (records.length > 2048) return false;
+    return this.request('appendSeeded', {stamp, records});
+  }
   async append(records) {let inserted = 0; for (let i = 0; i < Math.max(1, records.length); i += 2048) inserted += (await this.request('append', {records: records.slice(i, i + 2048)})).inserted; return {inserted};}
   async reader() {if (this.isReader) return this; await this.append([]); this.readClient ||= new HistoryArchive(this.dir, this.retentionDays, true); this.readClient.retentionDays = this.retentionDays; return this.readClient;}
   async query(values, options) {return (await this.reader()).request('query', values, options);}

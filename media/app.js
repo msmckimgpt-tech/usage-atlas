@@ -63,7 +63,7 @@
   const symbolPath = (type, size) => {const key = type + size; let d = symbolCache.get(key); if (d === undefined) symbolCache.set(key, d = d3.symbol().type(symbolTypes[type]).size(size)()); return d;};
   // 강조 색인은 그릴 때 DOM 탐색 없이 직접 채우고, 바뀐 노드만 갱신한다.
   let traceIndex = [];
-  const addTrace = (sel, key, owner, highlightable, op = 1) => {const node = sel.node(); node.classList.add('ua-trace'); traceIndex.push({node, key, owner, highlightable, op, opSet: op === 1, muted: false, highlighted: false}); return sel;};
+
   function emphasize(provider, series = null) {
     const target = providerVisibility.visible(ids, state.hiddenProviders).includes(provider) ? provider : null;
     const stamp = series ? 'series:' + series : 'provider:' + (target || '');
@@ -84,6 +84,7 @@
       if (highlighted !== item.highlighted) {item.highlighted = highlighted; item.node.classList.toggle('ua-highlight-trace', highlighted);}
     }
   }
+  const clockFormat = new Intl.DateTimeFormat('ko-KR', {hour:'2-digit', minute:'2-digit', hour12:false});
   const fmtFormat = new Intl.DateTimeFormat('ko-KR', {month: '2-digit', day: '2-digit', weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false});
   const fmt = time => fmtFormat.format(new Date(time));
   const round = n => Math.round(n * 10) / 10;
@@ -97,7 +98,14 @@
   const seriesKey = s => s.key || `${s.id}-${s.w}`;
   const axisCanvas = document.createElement('canvas'); axisCanvas.width = axisCanvas.height = 1;
   const axisContext = axisCanvas.getContext('2d');
-  const measureAxis = text => axisContext.measureText(text).width;
+  const axisWidths = new Map();
+  function measureAxis(text) {
+    if (!axisWidths.has(text)) {
+      if (axisWidths.size >= 1024) axisWidths.clear();
+      axisWidths.set(text, axisContext.measureText(text).width);
+    }
+    return axisWidths.get(text);
+  }
   const creditAt = (id, time) => {const l = model.data[id]?.ledger || []; const n = d3.bisector(x => x.time).right(l, time) - 1; return n >= 0 ? l[n].credit?.[state.mode] ?? null : null;};
   const creditPoints = id => (model.data[id]?.ledger || []).map(p => ({...p, amount: p.credit?.[state.mode] ?? null, reset:p.credit?.reset, gapContext:state.mode === 'total' ? p.credit?.cumulativeSegment ?? p.credit?.segment : p.credit?.segment, gapPolicy:state.mode === 'total' ? 'cumulative' : 'cycle', continuous: !!p.credit?.[state.mode + 'Continuous']}));
   const creditUnit = id => model.data[id]?.ledgerUnit || 'USD';
@@ -111,8 +119,45 @@
   const creditNumber = (n, providerOrUnit) => globalThis.usageAtlasAmountFormat.format(n, providerOrUnit === 'codex' || providerOrUnit === 'credits' ? model.codexCreditDecimals : model.claudeUsdDecimals);
   // 범위만 바뀐 프레임은 공급자 표시줄·컨트롤 동기화를 건너뛴다. 전체 갱신이 같은 프레임에 요청되면 그쪽이 우선한다.
   let fullPending = false, rangeOnly = false, navWidth = 0, axisFont = '';
-  const requestDraw = () => {fullPending = true; cancelAnimationFrame(raf); raf = requestAnimationFrame(draw);};
-  const requestRangeDraw = () => {rangeOnly = !fullPending; cancelAnimationFrame(raf); raf = requestAnimationFrame(draw);};
+  let frameTicket = 0, rangeBatch;
+  const requestDraw = () => {rangeBatch = undefined; frameTicket++; fullPending = true; cancelAnimationFrame(raf); raf = requestAnimationFrame(draw);};
+  let drawingUpdate = false;
+  function drawUpdate() {
+    if (drawingUpdate || fullPending || rangeOnly || rangeBatch || document.hidden) {requestDraw(); return;}
+    cancelAnimationFrame(raf);
+    fullPending = true;
+    const work = draw();
+    if (work) {
+      drawingUpdate = true;
+      work.finally(() => {drawingUpdate = false;});
+    }
+  }
+  function requestRangeDraw() {
+    if (fullPending || document.hidden) {
+      requestDraw();
+      return;
+    }
+    rangeOnly = true;
+    const ticket = ++frameTicket;
+    if (rangeBatch) {
+      rangeBatch.ticket = ticket;
+      return;
+    }
+    const batch = rangeBatch = {ticket, work:undefined};
+    function flush() {
+      if (batch.ticket === frameTicket) batch.work = draw();
+      return batch.work;
+    }
+    cancelAnimationFrame(raf);
+    raf = requestAnimationFrame(() => {
+      if (rangeBatch !== batch) return;
+      rangeBatch = undefined;
+      return flush();
+    });
+    queueMicrotask(() => {
+      if (rangeBatch === batch && !document.hidden) flush();
+    });
+  }
   const historyDays = value => Number.isInteger(value) && value >= 1 && value <= 365 ? value : 7;
   const defaultRange = extent => bounded([model.now - historyDays(model.chartHistoryDays) * 86400000, model.now + week], extent);
   const resetRange = () => {state.range = null; if (view) view.domain = defaultRange(view.extent); save(); requestRangeDraw();};
@@ -178,15 +223,34 @@
       api.postMessage({type: 'historyExtend', from, end: view.domain[1]});
     } else setRange([Math.max(view.extent[0], from), view.domain[1]]);
   });
+  let observationSequence = -1, observationRows = new Map(), observationErrors = {};
+  function receiveObservations(packet) {
+    if (!packet || !Number.isSafeInteger(packet.sequence) || packet.sequence <= observationSequence || !Array.isArray(packet.rows)) return false;
+    observationSequence = packet.sequence;
+    observationRows = new Map(packet.rows.filter(row => row && providerVisibility.valid(row.provider) && number(row.time)).map(row => [row.provider, row]));
+    observationErrors = packet.errors || {};
+    return true;
+  }
+  receiveObservations(model.observationPreview);
+  const providerSummary = new WeakMap();
   function providerInfo() {
     for (const id of ids) {
-      const p = model.data[id], last = p?.last;
-      const message = p?.status?.message || '수집 대기';
+      const p = model.data[id], pendingRow = observationRows.get(id), last = pendingRow || p?.last;
+      const message = pendingRow ? '저장 중' : observationErrors[id] || p?.status?.message || '수집 대기';
       const stale = Boolean(last && model.now - last.time > (number(model.staleAfterMs) ? model.staleAfterMs : 900000));
       const plan = last?.plan || '요금제 미확인';
-      const status = `${message}${stale ? ' · 기록 지연' : ''}${last ? ' · ' + new Date(last.time).toLocaleTimeString('ko-KR', {hour: '2-digit', minute: '2-digit', hour12: false}) : ''}`;
+      const status = `${message}${stale ? ' · 기록 지연' : ''}${last ? ' · ' + clockFormat.format(last.time) : ''}`;
       const detail = `${plan} · ${status} · 최근 관측 ${last ? fmt(last.time) : '없음'}${p?.status?.next ? ' · 다음 조회 ' + fmt(p.status.next) : ''}`;
+      const button = el(id), total = creditAt(id, model.now), available = creditAvailable(id);
+      const pending = state.credit && !canEstimate(id);
+      const key = JSON.stringify([detail, stale, message, names[id], state.hiddenProviders.includes(id), last?.windows,
+        state.mode, state.credit, state.creditMode, state.creditBasis, total, available, pending, last?.creditBalance,
+        creditUnit(id), model.codexCreditDecimals, model.claudeUsdDecimals, p?.ledger?.at(-1)?.billing]);
+      if (providerSummary.get(button) === key) continue;
+      providerSummary.set(button, key);
       const descriptions = [];
+      if (pendingRow) button.dataset.observationTime = String(last.time);
+      else delete button.dataset.observationTime;
       for (const w of ['five', 'week']) {
         const v = last?.windows[w]?.used, cell = root.querySelector(`[data-legend-cell="${id}-${w}"]`);
         cell.textContent = number(v) ? `${round(v)}% · 잔여 ${round(100 - v)}%` : '-';
@@ -197,9 +261,15 @@
       el(id + '-plan').textContent = plan; el(id + '-plan').title = '현재 요금제 ' + plan; el(id + '-status').textContent = status; el(id + '-status').title = detail;
       el(id).title = (state.hiddenProviders.includes(id) ? names[id] + ' 그래프 표시' : names[id] + ' 그래프 숨기기') + ' · ' + detail; el(id).dataset.stale = String(stale || message !== '정상');
       el(id).setAttribute('aria-label', `${names[id]} 그래프 ${state.hiddenProviders.includes(id) ? '표시' : '숨기기'}. ${descriptions.join('. ')}. ${detail}`);
-      const unit = creditUnit(id), total = creditAt(id, model.now);
-      const summary = !creditAvailable(id) || !number(total) ? '-' : unit === 'credits' ? `관측 감소 ${creditNumber(total, id)} 크레딧${number(last?.creditBalance) ? ' · 잔액 ' + creditNumber(last.creditBalance, id) : ''}` : `관측 지출 $${creditNumber(total, id)}`;
-      const pending = state.credit && !canEstimate(id);
+      if (pendingRow && state.credit) {
+        const native = number(last.creditBalance) ? '잔액 ' + creditNumber(last.creditBalance, id) + ' 크레딧'
+          : number(last.spentUsd) ? '관측 지출 $' + creditNumber(last.spentUsd, id) : '';
+        el(id + '-credit').textContent = native; el(id + '-credit').title = native;
+        el(id).dataset.creditState = 'pending';
+        continue;
+      }
+      const unit = creditUnit(id);
+      const summary = !available || !number(total) ? '-' : unit === 'credits' ? `관측 감소 ${creditNumber(total, id)} 크레딧${number(last?.creditBalance) ? ' · 잔액 ' + creditNumber(last.creditBalance, id) : ''}` : `관측 지출 $${creditNumber(total, id)}`;
       if (providerVisibility.isAntigravity(id) || id === 'antigravity') {el(id + '-credit').textContent = state.credit ? '-' : ''; el(id + '-credit').title = '추가 크레딧 소비 자료 없음'; el(id).dataset.creditState = state.credit ? 'unavailable' : 'off'; continue;}
       const conversion = state.creditBasis === 'billing' ? (pending ? '금액 기준 · 가격 미확인' : '공식 월 기본 구독료 대비 지출 비율') : pending ? `자동 환산 대기 · ${!creditAvailable(id) ? '원단위 기록 없음' : state.mode === 'usage' && !number(total) ? '주간 기준 미확인' : '관측 근거 부족'} · 합산 대기` : state.creditMode === 'estimate' ? '사용률에 추정 합산' : '크레딧·금액 ' + ({usage: '주간 사용', delta: '변화량', total: '전체 누적'}[state.mode]);
       el(id).dataset.creditState = !state.credit ? 'off' : pending ? 'pending' : displayCreditMode() === 'estimate' ? 'estimated' : 'native';
@@ -211,17 +281,18 @@
     const environment = `${model.host || '로컬'} · 기록 ${model.count ?? 0}건`;
     el('environment').textContent = environment; el('environment').title = environment;
   }
-  const quota = (id, w) => chartGraphs.quota(model.data[id], id, w, {...state, antigravitySmoothingMinutes: model.antigravitySmoothingMinutes, credit: state.credit && state.creditBasis !== 'billing'});
+  const quota = (id, w, memo) => chartGraphs.quota(model.data[id], id, w, {...state, antigravitySmoothingMinutes: model.antigravitySmoothingMinutes, credit: state.credit && state.creditBasis !== 'billing'}, memo);
 
   function syncProviders() {
-    const extra = Object.keys(model.data).filter(id => providerVisibility.isAntigravity(id) || id === 'antigravity');
+    for (const name of pointCaches.keys()) if (!model.data[name.split('/')[0]]) pointCaches.delete(name);
+    const extra = [...new Set([...Object.keys(model.data), ...observationRows.keys()])].filter(id => providerVisibility.isAntigravity(id) || id === 'antigravity');
     const available = ['codex', 'claude', ...extra];
-    ids.splice(0, ids.length, ...available.filter(id => providerVisibility.enabled(id, model.data[id], model.visibility)));
+    ids.splice(0, ids.length, ...available.filter(id => providerVisibility.enabled(id, observationRows.has(id) ? {last:observationRows.get(id)} : model.data[id], model.visibility)));
     for (const id of ['codex', 'claude']) el(id).hidden = !ids.includes(id);
     providerKeys.splice(0, providerKeys.length, ...[...ids].sort((a, b) => b.length - a.length));
     for (const node of root.querySelectorAll('[data-antigravity]')) if (!ids.includes(node.dataset.antigravity)) node.remove();
     for (const id of extra.filter(id => ids.includes(id))) {
-      const label = model.data[id]?.last?.label;
+      const label = observationRows.get(id)?.label || model.data[id]?.last?.label;
       names[id] = providerVisibility.name(id, label);
       colors[id] = 'light-dark(' + providerVisibility.color(id, false) + ',' + providerVisibility.color(id, true) + ')';
       let button = el(id);
@@ -239,7 +310,13 @@
     root.querySelector('.ua-providers').dataset.count = ids.length;
     root.querySelector('.ua-providers').hidden = ids.length === 0;
   }
+  let controlsKey;
   function sync() {
+    const key = JSON.stringify([state.mode, state.basis, state.credit, state.creditMode, state.creditBasis, state.refs, state.paceRecord,
+      state.hiddenProviders, model.visibility, model.forecastEnabled, model.colorMode, model.theme, model.tooltipTransparency,
+      model.pageWidth, model.pageHeight, [...observationRows].map(([id, row]) => [id,row.label]), Object.entries(model.data).map(([id,p]) => [id,p.last?.label])]);
+    if (key === controlsKey) return;
+    controlsKey = key;
     syncProviders();
     for (const k of ['mode', 'basis']) el(k).value = state[k];
     for (const k of ['credit', 'refs']) el(k).checked = state[k];
@@ -265,7 +342,6 @@
     }
     root.style.colorScheme = state.theme === 'system' ? ([2, 3].includes(model.theme) ? 'dark' : 'light') : state.theme;
     document.documentElement.style.colorScheme = root.style.colorScheme;
-    document.body.style.backgroundColor = getComputedStyle(root).backgroundColor;
   }
   // 점 전체에 대한 O(N) 계산은 데이터·보기 모드가 바뀔 때만 한다. 확대·이동 프레임은 이 결과를 재사용한다.
   const chunkify = (points, broken) => {
@@ -275,13 +351,34 @@
     return chunks;
   };
   let derived = null, drawSeq = 0;
+  const windowCache = new WeakMap();
+  const pointCaches = new Map();
+  function preparedWindow(id, window, key) {
+    const input = model.data[id]?.windows?.[window], available = creditAvailable(id);
+    const cached = input && windowCache.get(input);
+    if (cached && cached.key === key && cached.available === available && cached.id === id && cached.window === window) return cached.series;
+    const name = id + '/' + window;
+    let memo = pointCaches.get(name);
+    if (!memo || memo.key !== key || memo.available !== available) {
+      pointCaches.set(name, memo = {key, available});
+    }
+    const series = quota(id, window, memo).map(s => ({...s, hasData:s.points.some(p => number(p.y)),
+      hasEstimated:s.points.some(p => p.estimated), bridges:gaps.bridges(s.points, 'y'), chunks:chunkify(s.points, p => !p.continuous)}));
+    if (input) windowCache.set(input, {key, available, id, window, series});
+    return series;
+  }
   function derive() {
     const visible = providerVisibility.visible(ids, state.hiddenProviders);
     const key = [state.mode, state.basis, state.credit, state.creditMode, state.creditBasis, displayCreditMode(), model.antigravitySmoothingMinutes, visible.join()].join('|');
-    if (derived && derived.model === model && derived.key === key) return derived;
-    const quotas = new Map(visible.flatMap(id => ['five', 'week'].map(w => [id + '-' + w, quota(id, w)])));
-    const data = [...quotas.values()].flat().map(s => ({...s, hasData: s.points.some(p => number(p.y)), hasEstimated: s.points.some(p => p.estimated), bridges: gaps.bridges(s.points, 'y'), chunks: chunkify(s.points, p => !p.continuous)}));
-    const all = ids.flatMap(id => Object.values(model.data[id]?.windows || {}).flat());
+    const sources = ids.flatMap(id => {
+      const p = model.data[id];
+      return [id, p?.windows?.five, p?.windows?.week, p?.events, p?.ledger, p?.ledgerAvailable, number(p?.last?.spentUsd)];
+    });
+    if (derived && derived.key === key && derived.firstObserved === model.firstObserved &&
+        sources.length === derived.sources.length && sources.every((value, i) => value === derived.sources[i])) return derived;
+    const quotas = new Map(visible.flatMap(id => ['five', 'week'].map(w => [id + '-' + w, preparedWindow(id, w, key)])));
+    const data = [...quotas.values()].flat();
+    const firstPoints = ids.flatMap(id => Object.values(model.data[id]?.windows || {}).filter(rows => rows.length).map(rows => rows[0].time));
     const events = visible.flatMap(id => chartGraphs.events(model.data[id], id, {...state, antigravitySmoothingMinutes: model.antigravitySmoothingMinutes}).map(e => ({...e, id, w: e.window}))).filter(e => e.kind !== 'scheduled-reset');
     const nativeCredits = visible.filter(id => state.credit && creditAvailable(id) && displayCreditMode() === 'money' && model.data[id]?.ledger.some(p => number(p.credit?.[state.mode])));
     const nativeData = nativeCredits.flatMap(id => creditGraphs.series(model.data[id], id, state)).map(s => ({...s, hasData: s.points.some(p => number(p.y)), hasEstimated: s.points.some(p => p.estimated), bridges: gaps.bridges(s.points, 'y'), chunks: chunkify(s.points, p => p.continuous === false)}));
@@ -293,15 +390,117 @@
       const byTime = new Map(s.points.map(p => [p.time, p]));
       for (const next of s.points) if (['scheduled-reset', 'early-reset'].includes(next.event?.kind)) {
         const p = byTime.get(next.event.fromTime);
-        if (next.time > model.now || !p || !number(p.y)) continue;
+        if (!p || !number(p.y)) continue;
         cycleEnds.push({s, p, event: next.event});
       }
     }
-    const firstTime = model.firstObserved ?? all.reduce((min, p) => p.time < min ? p.time : min, Infinity);
-    derived = {model, key, visible, quotas, data, all, events, nativeCredits, nativeData, nativePoints, nativeBridges, cycleEnds, hasEstimated, firstTime: Number.isFinite(firstTime) ? firstTime : undefined};
+    const firstTime = model.firstObserved ?? Math.min(...firstPoints);
+    derived = {sources, firstObserved:model.firstObserved, key, visible, quotas, data, hasPoints: firstPoints.length > 0, events, nativeCredits, nativeData, nativePoints, nativeBridges, cycleEnds, hasEstimated, firstTime: Number.isFinite(firstTime) ? firstTime : undefined};
     return derived;
   }
+  // The active frame stays interactive until commit. Update the preceding detached layers for the next swap.
+  let spareTicks, spareEnds, spareEvents, activeTicks, activeEnds, activeEvents;
+  const svgNode = tag => document.createElementNS('http://www.w3.org/2000/svg', tag);
+  function attribute(node, name, value) {
+    const text = String(value);
+    if (node.getAttribute(name) !== text) node.setAttribute(name, text);
+  }
+  function timeTicks(group, axis, left, bottom) {
+    let index = 0;
+    const children = group.tickNodes ||= [];
+    const take = tag => {
+      let node = children[index++];
+      if (node?.localName !== tag) {
+        const next = svgNode(tag);
+        if (node) node.replaceWith(next); else group.appendChild(next);
+        node = children[index-1] = next;
+      }
+      return node;
+    };
+    for (const [kind, ticks, length] of [['day', axis.dayTicks, 8], ['hour', axis.hourTicks, 4]]) {
+      const node = take('path');
+      attribute(node, 'data-' + kind + '-ticks', ticks.length);
+      attribute(node, 'd', ticks.map(px => `M${left + px},${bottom}v${length}`).join(''));
+      attribute(node, 'stroke', 'var(--ua-muted)');
+      attribute(node, 'stroke-width', kind === 'day' ? 1 : .6);
+      attribute(node, 'opacity', kind === 'day' ? .8 : .5);
+      attribute(node, 'fill', 'none');
+    }
+    for (const [ticks, isDate] of [[axis.hours, false], [axis.dates, true]]) for (const tick of ticks) {
+      const node = take('text');
+      attribute(node, 'x', left + tick.x);
+      attribute(node, 'y', bottom + (isDate ? (axis.hours.length ? 35 : 19) + tick.row * 16 : 19));
+      node.toggleAttribute('data-hour-label', !isDate);
+      node.toggleAttribute('data-date-tick', isDate);
+      if (isDate) attribute(node, 'data-date-keys', tick.keys.join(','));
+      else node.removeAttribute('data-date-keys');
+      attribute(node, 'data-axis-time', tick.time);
+      attribute(node, 'data-axis-context', !!tick.context);
+      attribute(node, 'text-anchor', tick.anchor);
+      if (node.textContent !== tick.text) node.textContent = tick.text;
+    }
+    while (children.length > index) children.pop().remove();
+  }
+  function drawObservations() {
+    const chart = el('chart');
+    chart.querySelector('[data-observations]')?.remove();
+    if (!observationRows.size || !view || state.mode !== 'usage' || state.basis !== 'current' ||
+        state.credit && displayCreditMode() === 'estimate' || !view.observationY) return;
+    const group = svgNode('g');
+    group.setAttribute('data-observations', '');
+    group.setAttribute('pointer-events', 'none');
+    for (const [id, row] of observationRows) {
+      if (!ids.includes(id) || state.hiddenProviders.includes(id) || row.time < view.domain[0] || row.time > view.domain[1]) continue;
+      for (const w of ['five', 'week']) {
+        const value = row.windows?.[w]?.used;
+        if (!number(value)) continue;
+        const cy = view.observationY(value);
+        if (cy < view.top || cy > view.bottom) continue;
+        const dot = svgNode('circle');
+        attribute(dot, 'data-observation-time', row.time); attribute(dot, 'data-provider', id); attribute(dot, 'data-window', w);
+        attribute(dot, 'cx', view.observationX(row.time)); attribute(dot, 'cy', cy); attribute(dot, 'r', w === 'week' ? 4 : 3);
+        attribute(dot, 'stroke', colors[id]); attribute(dot, 'fill', 'var(--ua-bg)'); attribute(dot, 'stroke-width', 2);
+        group.appendChild(dot);
+      }
+    }
+    if (group.childElementCount) chart.appendChild(group);
+  }
+  let renderChannel;
+  function resumeRender() {
+    if (globalThis.scheduler?.yield) return globalThis.scheduler.yield();
+    if (typeof MessageChannel === 'undefined') return new Promise(resolve => setTimeout(resolve, 0));
+    if (!renderChannel) {
+      renderChannel = new MessageChannel();
+      renderChannel.port1.onmessage = () => renderContinuations.shift()?.();
+    }
+    return new Promise(resolve => {renderContinuations.push(resolve); renderChannel.port2.postMessage(0);});
+  }
+  const renderContinuations = [];
   function draw() {
+    const ticket = ++frameTicket, frame = renderFrame();
+    function advance() {
+      const start = performance.now();
+      while (ticket === frameTicket) {
+        if (frame.next().done) return;
+        if (model.count >= 256 && performance.now() - start >= 8) {
+          const resume = resumeRender();
+          return resume.then(advance);
+        }
+      }
+    }
+    return advance();
+  }
+  function* renderFrame() {
+    const nextTraces = [], lines = [], trends = [], markers = [], axisLabels = [];
+    const addTrace = (sel, key, owner, highlightable, op = 1) => {
+      const node = sel.node();
+      node.classList.add('ua-trace');
+      if (node.hasAttribute('data-series') || node.hasAttribute('data-interpolated')) lines.push(node);
+      else if (node.hasAttribute('data-forecast-trend')) trends.push(node);
+      else if (node.hasAttribute('data-forecast-marker')) markers.push(node);
+      nextTraces.push({node, key, owner, highlightable, op, opSet: op === 1, muted: false, highlighted: false});
+      return sel;
+    };
     const previousHover = hoverPosition;
     const chartFocused = document.activeElement?.hasAttribute('data-chart-hit');
     const focusedLine = document.activeElement?.dataset?.detailsLine;
@@ -312,14 +511,16 @@
     const skipChrome = rangeOnly && !fullPending; rangeOnly = fullPending = false;
     const chartBox = el('chart').getBoundingClientRect();
     navWidth = el('navigator').clientWidth;
-    if (!skipChrome || !axisFont) axisFont = `12px ${getComputedStyle(root).fontFamily}`;
+    if (!axisFont) axisFont = `12px ${getComputedStyle(root).fontFamily}`;
     if (!skipChrome) {sync(); providerInfo();}
-    el('tooltip').hidden = true; el('guide').hidden = true; el('selection').hidden = true; lastTipKey = ''; traceIndex = [];
-    const svg = d3.select(el('chart')); svg.selectAll('*').remove();
+    el('tooltip').hidden = true; el('guide').hidden = true; el('selection').hidden = true; lastTipKey = '';
+    yield;
+    const chartRoot = d3.select(el('chart'));
+    const svg = d3.select(document.createElementNS('http://www.w3.org/2000/svg','g'));
     const width = Math.max(240, chartBox.width), narrow = width < 700;
     const height = Math.max(200, chartBox.height), left = narrow ? 42 : 58, right = Math.max(left + 60, width - 12), top = 32;
-    svg.attr('viewBox', `0 0 ${width} ${height}`).attr('height', height);
-    const {visible, quotas, data, all, events, nativeCredits, nativeData, nativePoints, nativeBridges, cycleEnds: cycleEndList, hasEstimated, firstTime} = derive();
+    const {visible, quotas, data, hasPoints, events, nativeCredits, nativeData, nativePoints, nativeBridges, cycleEnds: cycleEndList, hasEstimated, firstTime} = derive();
+    yield;
     const resets = visible.flatMap(id => ['five', 'week'].map(w => ({id, w, time: model.data[id]?.last?.windows[w]?.reset}))).filter(r => number(r.time) && r.time > model.now);
     const start = firstTime ?? model.now;
     // 첫 기록이 최근이어도 현재를 중앙에 놓도록 과거 빈 구간을 확보한다.
@@ -329,8 +530,7 @@
     const axis = globalThis.usageAtlasTimeAxis.layout(domain, right - left, measureAxis);
     const dateRows = Math.max(1, ...axis.dates.map(tick => tick.row + 1)), axisRows = dateRows + (axis.hours.length ? 1 : 0);
     const bottom = height - 112 - Math.max(0, axisRows - 2) * 16;
-    view = {extent: full, domain, left, right, width, top, bottom, height}; navigator();
-    svg.attr('data-domain-start', domain[0]).attr('data-domain-end', domain[1]).attr('data-extent-start', full[0]).attr('data-extent-end', full[1]);
+    const nextView = {extent: full, domain, left, right, width, top, bottom, height};
     const x = d3.scaleLinear().domain(domain).range([left, right]);
     const forecastTrends = model.forecastEnabled === false ? [] : visible.flatMap(id => ['five', 'week'].map(w => {
       const provider = model.data[id], last = provider?.windows?.[w]?.at(-1), curve = forecasts.curve(provider?.forecast?.[w], last, state, model.now);
@@ -345,6 +545,7 @@
       return {id, w, ...curve};
     })).filter(s => s && s.points.at(-1).time >= domain[0] && s.points[0].time <= domain[1]);
     // 예측 기록: 지나간 시간의 과거 예측선을 실제 사용량 위에 겹친다. 사용률 보기에서만 같은 축으로 비교할 수 있다.
+    yield;
     const recordOn = state.paceRecord && model.forecastEnabled !== false && recordUsable();
     // 기준 고정: 주기마다 하나로 고정한 기준 예측. 예측 시각: 고른 시각에 기록돼 있던 예측(스냅샷 사이는 베지어로 보정).
     let recordLines = [], recordRange = null, recordAtTime = null;
@@ -367,12 +568,11 @@
     const {rawTotal, split, refs, maximum, unscaledMaximum} = chartGraphs.limits(plotted, domain, state);
     const units = [...new Set(nativeCredits.map(creditUnit))];
     const y = d3.scaleLinear().domain([0, maximum]).range([bottom, top]);
+    nextView.observationX = x; nextView.observationY = y;
     const uy = d3.scaleLinear().domain([0, unscaledMaximum]).range([bottom, top]);
     const feeMaximum = chartGraphs.billingMaximum(nativeData, domain, state.mode);
     const by = d3.scaleLinear().domain([0, feeMaximum]).range([bottom, top]);
     const scale = s => s.billing ? by : split && !s.known ? uy : y;
-    svg.attr('data-y-billing-max', state.creditBasis === 'billing' && state.credit ? feeMaximum : null);
-    svg.attr('data-y-max', y.domain()[1]).attr('data-y-unscaled-max', uy.domain()[1]);
     const inView = (points, bridges) => {
       const values = [], lo = chartGraphs.lowerBound(points, domain[0]), hi = chartGraphs.upperBound(points, domain[1], lo);
       for (let i = lo; i < hi; i++) if (number(points[i].amount)) values.push(points[i].amount);
@@ -387,13 +587,18 @@
       let lo = d3.min(values) ?? 0, hi = d3.max(values) ?? 1;
       return [unit, [lo, hi]];
     }));
+    yield;
     const text = (s, px, py, cls = '') => svg.append('text').attr('x', px).attr('y', py).attr('class', cls).text(s);
     const marker = (g, id, px, py, size = 40) => g.append('path').attr('d', symbolPath(id === 'codex' ? 'circle' : 'diamond', size)).attr('transform', `translate(${px},${py})`).attr('fill', colors[id]).attr('stroke', 'var(--ua-bg)').attr('vector-effect', 'non-scaling-stroke');
     const estimated = hasEstimated || forecastTrends.length > 0;
     const pendingEstimate = state.credit && state.creditBasis !== 'billing' && visible.some(id => !canEstimate(id));
     const rawAxis = state.mode === 'total' ? '미환산 pp' : state.mode === 'delta' ? '원본 pp' : '원본 %';
     text((state.mode === 'delta' ? '변화량 pp' : state.mode === 'total' ? rawTotal && !split ? '관측 누적 pp' : '관측 누적 %' : split ? '기본 용량 %' : '사용률 %') + (estimated ? pendingEstimate ? ' (일부 추정)' : ' (추정)' : pendingEstimate ? ' · 환산 대기' : ''), left, top - 14, 'ua-axis');
-    const insideAxis = (value, px, py) => text(value, px, py, 'ua-inside-axis').attr('text-anchor', 'end').attr('data-inside-axis', '');
+    const insideAxis = (value, px, py) => {
+      const label = text(value, px, py, 'ua-inside-axis').attr('text-anchor', 'end').attr('data-inside-axis', '');
+      axisLabels.push(label.node());
+      return label;
+    };
     if (split) {insideAxis(rawAxis, right - 5, top - 14).append('title').text(state.mode === 'total' ? '배율 이력이 없는 관측 증가분은 원본 퍼센트포인트로 유지' : '배율 미확인: 해당 요금제 한도 기준'); for (const n of uy.ticks(3)) insideAxis(round(n), right - 5, uy(n) + 4);}
     if (state.credit && state.creditBasis === 'billing') {
       const offset = split ? Math.max(measureAxis(rawAxis), ...uy.ticks(3).map(value => measureAxis(String(round(value))))) + 16 : 0;
@@ -420,6 +625,7 @@
     for (const n of ticks) {svg.append('line').attr('x1', left).attr('x2', right).attr('y1', y(n)).attr('y2', y(n)).attr('stroke', refs.includes(n) ? 'var(--ua-border)' : 'var(--ua-grid)'); text(round(n), left - 7, y(n) + 4).attr('text-anchor', 'end');}
     const frame = svg.append('rect').attr('data-chart-frame', '').attr('x', left).attr('y', top).attr('width', right - left).attr('height', bottom - top).attr('fill', 'none').attr('stroke', 'var(--ua-border)');
     svg.append('defs').append('clipPath').attr('id', 'ua-clip').append('rect').attr('x', left).attr('y', top).attr('width', right - left).attr('height', bottom - top);
+    yield;
     const g = svg.append('g').attr('clip-path', 'url(#ua-clip)');
     // 가까운 사건은 화면 좌표별로 묶어 긴 이력에서도 DOM 크기를 제한한다.
     const eventGroups = new Map();
@@ -434,13 +640,58 @@
       eventGroups.get(key).push(e);
     }
     const eventMarks = [...eventGroups.values()].map(group => ({...(group.findLast(e => e.kind === 'early-reset') || group.at(-1)), count: group.length}));
-    for (const e of eventMarks) {
-      const px = x(e.time), py = top + 12 + (e.w === 'week' ? 12 : 0), key = `${e.id}-${e.w}`;
-      if (e.kind === 'early-reset') addTrace(g.append('line').attr('data-event-line', key).attr('x1', px).attr('x2', px).attr('y1', top).attr('y2', bottom).attr('stroke', colors[e.id]).attr('stroke-dasharray', '2 5').attr('opacity', .38), key, e.id, false, .38);
-      addTrace(g.append('path').attr('data-event', key).attr('data-event-kind', e.kind).attr('data-event-count', e.count).attr('data-time', e.time).attr('d', symbolPath(e.kind === 'early-reset' ? 'triangle' : 'diamond', 50)).attr('transform', `translate(${px},${py})`).attr('fill', colors[e.id]).attr('stroke', 'var(--ua-bg)'), key, e.id, false, 1);
+    const eventLayer = spareEvents || svgNode('g'), marksByIndex = eventLayer.eventMarks ||= [];
+    spareEvents = null;
+    const eventTrace = (tag, op) => {
+      const node = svgNode(tag);
+      node.setAttribute('class','ua-trace');
+      return {node, op, opSet:op === 1, muted:false, highlighted:false};
+    };
+    const guides = new Map();
+    for (let i = 0; i < eventMarks.length; i++) {
+      if (i && i % 64 === 0) yield;
+      const e = eventMarks[i], px = x(e.time), py = top + 12 + (e.w === 'week' ? 12 : 0), key = e.id + '-' + e.w;
+      let item = marksByIndex[i];
+      if (!item) {
+        marksByIndex[i] = item = {mark:eventTrace('path',1)};
+        item.mark.node.setAttribute('stroke','var(--ua-bg)');
+        eventLayer.appendChild(item.mark.node);
+      }
+      if (e.kind === 'early-reset') {
+        let guide = guides.get(key);
+        if (!guide) guides.set(key, guide = {id:e.id, segments:[]});
+        guide.segments.push(`M${px},${top}V${bottom}`);
+      }
+      const mark = item.mark, node = mark.node;
+      if (mark.key !== key) {mark.key = key; mark.owner = e.id; node.setAttribute('data-event',key);}
+      if (item.kind !== e.kind) {
+        item.kind = e.kind;
+        node.setAttribute('data-event-kind',e.kind);
+        node.setAttribute('d',symbolPath(e.kind === 'early-reset' ? 'triangle' : 'diamond',50));
+      }
+      attribute(node,'data-event-count',e.count); attribute(node,'data-time',e.time);
+      attribute(node,'transform',`translate(${px},${py})`); attribute(node,'fill',colors[e.id]);
+      nextTraces.push(mark);
     }
+    while (marksByIndex.length > eventMarks.length) {
+      const item = marksByIndex.pop();
+      item.mark.node.remove();
+    }
+    const guideLayer = svgNode('g');
+    for (const [key, guide] of guides) {
+      const line = eventTrace('path', .38);
+      line.key = key; line.owner = guide.id;
+      attribute(line.node, 'data-event-line', key);
+      attribute(line.node, 'fill', 'none'); attribute(line.node, 'stroke', colors[guide.id]);
+      attribute(line.node, 'stroke-dasharray', '2 5'); attribute(line.node, 'opacity', .38);
+      attribute(line.node, 'd', guide.segments.join(''));
+      guideLayer.appendChild(line.node);
+      nextTraces.push(line);
+    }
+    g.node().append(guideLayer, eventLayer);
     const pointMarks = [], inDomain = points => points[0].time <= domain[1] && points.at(-1).time >= domain[0];
     for (const s of data) {
+      yield;
       const key = `${s.id}-${s.w}`, op = s.w === 'week' ? .95 : .82, ys = scale(s), lineGen = d3.line().x(p => x(p.time)).y(p => ys(p.y));
       const dParts = [], combined = [], singles = [];
       for (const points of s.chunks) {
@@ -455,6 +706,7 @@
       for (const points of singles) if (points[0].time >= lastLineTime) emitSingle(points);
     }
     for (const s of nativeData) {
+      yield;
       const cy = scale(s), key = seriesKey(s), lineGen = d3.line().x(p => x(p.time)).y(p => cy(p.y));
       const dParts = [], combined = [], singles = [];
       for (const points of s.chunks) {
@@ -484,13 +736,42 @@
     for (const s of nativeData) bridgeLine(s, s.bridges, 'y', scale(s));
     const cycleEnds = new Map();
     for (const {s, p, event} of cycleEndList) {
-      if (p.time < domain[0] || p.time > domain[1]) continue;
+      if (event.time > model.now || p.time < domain[0] || p.time > domain[1]) continue;
       cycleEnds.set(`${s.id}-${s.w}-${Math.round(x(p.time) / 8)}`, {s, p, event});
     }
     // 완료 주기의 실제 마지막 관측점만 표시하며 경계의 마커도 잘리지 않게 한다.
     svg.select('defs').append('clipPath').attr('id', 'ua-marker-clip').append('rect').attr('x', left - 5).attr('y', top - 5).attr('width', right - left + 10).attr('height', bottom - top + 10);
-    const ends = svg.append('g').attr('clip-path', 'url(#ua-marker-clip)');
-    for (const {s, p, event} of cycleEnds.values()) {const key = `${s.id}-${s.w}`; addTrace(marker(ends, s.id, x(p.time), scale(s)(p.y), 30).datum(p).attr('data-cycle-end', key).attr('data-time', p.time).attr('data-reset-kind', event.kind).attr('fill', 'var(--ua-bg)').attr('stroke', colors[s.id]).attr('stroke-width', 1), key, s.id, true, 1);}
+    yield;
+    const endsLayer = spareEnds || svgNode('g');
+    spareEnds = null;
+    attribute(endsLayer, 'clip-path', 'url(#ua-marker-clip)');
+    const marks = endsLayer.markNodes ||= [];
+    let index = 0;
+    for (const {s, p, event} of cycleEnds.values()) {
+      const key = `${s.id}-${s.w}`;
+      if (index && index % 64 === 0) yield;
+      let node = marks[index++];
+      if (!node) {
+        node = svgNode('path');
+        attribute(node, 'fill', 'var(--ua-bg)');
+        attribute(node, 'vector-effect', 'non-scaling-stroke');
+        attribute(node, 'stroke-width', 1);
+        endsLayer.appendChild(node);
+        marks.push(node);
+      }
+      node.__data__ = p;
+      attribute(node, 'class', 'ua-trace');
+      attribute(node, 'd', symbolPath(s.id === 'codex' ? 'circle' : 'diamond', 30));
+      attribute(node, 'stroke', colors[s.id]);
+      attribute(node, 'transform', `translate(${x(p.time)},${scale(s)(p.y)})`);
+      attribute(node, 'data-cycle-end', key);
+      attribute(node, 'data-time', p.time);
+      attribute(node, 'data-reset-kind', event.kind);
+      node.removeAttribute('opacity');
+      nextTraces.push({node, key, owner:s.id, highlightable:true, op:1, opSet:true, muted:false, highlighted:false});
+    }
+    while (marks.length > index) marks.pop().remove();
+    svg.node().appendChild(endsLayer);
     const markerBuckets = new Map();
     for (const point of [...cycleEnds.values()].map(p => ({...p, ys: scale(p.s)})).concat(pointMarks)) {
       if (point.p.time < domain[0] || point.p.time > domain[1]) continue;
@@ -528,11 +809,10 @@
       addTrace(fm, key, p.id, true, 1); fm.append('title').text(title);
     }
     if (model.now >= domain[0] && model.now <= domain[1]) {g.append('line').attr('data-now', '').attr('x1', x(model.now)).attr('x2', x(model.now)).attr('y1', top).attr('y2', bottom).attr('stroke', 'var(--ua-focus)').attr('stroke-dasharray', '2 4'); text('현재', Math.max(left + 14, Math.min(right - 14, x(model.now))), state.credit && state.creditBasis === 'billing' && narrow ? Math.min(bottom - 8, top + 76) : units.length || state.credit && displayCreditMode() === 'estimate' ? top + 14 : top - 14, 'ua-inside-axis').attr('text-anchor', 'middle').attr('fill', 'var(--ua-focus)');}
-    for (const [kind, ticks, length] of [['day', axis.dayTicks, 8], ['hour', axis.hourTicks, 4]]) {
-      svg.append('path').attr(`data-${kind}-ticks`, ticks.length).attr('d', ticks.map(px => `M${left + px},${bottom}v${length}`).join('')).attr('stroke', 'var(--ua-muted)').attr('stroke-width', kind === 'day' ? 1 : .6).attr('opacity', kind === 'day' ? .8 : .5).attr('fill', 'none');
-    }
-    for (const tick of axis.hours) text(tick.text, left + tick.x, bottom + 19).attr('data-hour-label', '').attr('data-axis-time', tick.time).attr('data-axis-context', !!tick.context).attr('text-anchor', tick.anchor);
-    for (const tick of axis.dates) text(tick.text, left + tick.x, bottom + (axis.hours.length ? 35 : 19) + tick.row * 16).attr('data-date-tick', '').attr('data-date-keys', tick.keys.join(',')).attr('data-axis-time', tick.time).attr('data-axis-context', !!tick.context).attr('text-anchor', tick.anchor);
+    const ticksLayer = spareTicks || svgNode('g');
+    spareTicks = null;
+    timeTicks(ticksLayer, axis, left, bottom);
+    svg.node().appendChild(ticksLayer);
     // 초기화 표시는 그래프의 선에 직접 연결한다. 별도 목록은 만들지 않는다.
     const placed = [];
     for (const r of resets.filter(r => r.time >= domain[0] && r.time <= domain[1]).sort((a, b) => a.time - b.time)) {
@@ -542,9 +822,10 @@
       label.attr('x', px).attr('y', py).attr('fill', colors[r.id]).attr('data-reset-label', `${r.id}-${r.w}`).append('title').text(fmt(r.time));
       svg.append('line').attr('x1', x(r.time)).attr('x2', px + w).attr('y1', bottom + 3).attr('y2', py - 5).attr('stroke', colors[r.id]).attr('opacity', .5);
     }
-    if (!all.length) text('사용량 수집 대기', (left + right) / 2, (top + bottom) / 2).attr('text-anchor', 'middle');
+    if (!hasPoints) text('사용량 수집 대기', (left + right) / 2, (top + bottom) / 2).attr('text-anchor', 'middle');
     const guide = el('guide'), selection = el('selection');
     guide.style.height = (bottom - top) + 'px'; selection.style.height = (bottom - top) + 'px';
+    yield;
     const hit = svg.append('rect').attr('data-chart-hit', '').attr('tabindex', 0).attr('role', 'application').attr('aria-label', '사용량 그래프. 중간 버튼 드래그 수평 이동, 우클릭 드래그 중앙 기준 핀치 확대 축소, Ctrl 휠 마우스 위치 기준 확대 축소, Shift 휠 수평 이동. 좌우 방향키 탐색, 더하기 빼기 확대 축소, Home 설정한 기본 기간').attr('x', left).attr('y', top).attr('width', right - left).attr('height', bottom - top).attr('fill', 'transparent').style('touch-action', 'pan-y');
     let down = null, press = null, cursor = Math.min(model.now, domain[1]), tipRows = [];
     const clear = () => {hoverPosition = null; lastTipKey = ''; el('tooltip').hidden = true; delete el('tooltip').dataset.series; delete el('tooltip').dataset.detail; guide.hidden = true; emphasize(hoveredProvider);};
@@ -578,7 +859,7 @@
       const anyK = `${seriesKey(s)}|${Boolean(s.interpolated)}|*`;
       if (!traceMap.has(anyK)) traceMap.set(anyK, s);
     }
-    svg.selectAll('[data-series], [data-interpolated]').each(function() {
+    svg.selectAll(() => lines).each(function() {
       const key = this.dataset.series || this.dataset.interpolated;
       if (!details || lineTargets.has(key)) return;
       const trace = traceMap.get(`${key}|${Boolean(this.dataset.interpolated)}|${this.dataset.seriesKnown ?? '*'}`);
@@ -603,7 +884,7 @@
     const timeRange = (a, b) => {
       if (!number(a)) return number(b) ? fmt(b) : '-';
       if (!number(b) || a === b) return fmt(a);
-      const end = new Date(a).toDateString() === new Date(b).toDateString() ? new Date(b).toLocaleTimeString('ko-KR', {hour: '2-digit', minute: '2-digit', hour12: false}) : fmt(b);
+      const end = new Date(a).toDateString() === new Date(b).toDateString() ? clockFormat.format(b) : fmt(b);
       return `${fmt(a)} → ${end}`;
     };
     const detailTips = items => {
@@ -722,13 +1003,13 @@
       tip.style.transform = `translate3d(${tx}px,${ty}px,0)`;
       emphasize(hoveredProvider, activeSeries);
     };
-    svg.selectAll('[data-forecast-trend]').on('focus.forecast', function() {
+    svg.selectAll(() => trends).on('focus.forecast', function() {
       const s = this.__data__, time = (Math.max(domain[0], s.points[0].time) + Math.min(domain[1], s.points.at(-1).time)) / 2;
       const index = Math.max(1, Math.min(s.points.length - 1, d3.bisector(p => p.time).left(s.points, time)));
       show(x(time), scale(s)(gaps.at([s.points[index - 1], s.points[index]], 'y', time)));
     }).on('blur.forecast', clear).on('keydown.forecast', event => {if (event.key === 'Escape') clear();});
-    svg.selectAll('[data-forecast-marker]').on('focus.forecast', function() {const p = this.__data__; show(x(p.eta), predictionY(p));}).on('blur.forecast', clear).on('keydown.forecast', event => {if (event.key === 'Escape') clear();});
-    const pt = e => {const [rx, ry] = d3.pointer(e, svg.node()); return [Math.max(left, Math.min(right, rx)), ry];};
+    svg.selectAll(() => markers).on('focus.forecast', function() {const p = this.__data__; show(x(p.eta), predictionY(p));}).on('blur.forecast', clear).on('keydown.forecast', event => {if (event.key === 'Escape') clear();});
+    const pt = e => {const [rx, ry] = d3.pointer(e, chartRoot.node()); return [Math.max(left, Math.min(right, rx)), ry];};
     hit.on('pointerdown', function(e) {
       if (e.button !== 0 || chartDrag) {if (e.button === 1 || e.button === 2) clear(); return;}
       if (press) return;
@@ -773,7 +1054,16 @@
     });
     const note = `${fmt(domain[0])} – ${fmt(domain[1])}`;
     el('range').textContent = note; el('range').title = note; el('range').setAttribute('aria-label', note);
-    svg.selectAll('[data-inside-axis]').raise(); emphasizedTarget = null;
+    svg.selectAll(() => axisLabels).raise();
+    chartRoot.attr('viewBox', `0 0 ${width} ${height}`).attr('height', height);
+    chartRoot.attr('data-domain-start', domain[0]).attr('data-domain-end', domain[1]).attr('data-extent-start', full[0]).attr('data-extent-end', full[1]);
+    chartRoot.attr('data-y-billing-max', state.creditBasis === 'billing' && state.credit ? feeMaximum : null);
+    chartRoot.attr('data-y-max', y.domain()[1]).attr('data-y-unscaled-max', uy.domain()[1]);
+    view = nextView; navigator(); traceIndex = nextTraces;
+    chartRoot.node().replaceChildren(svg.node()); if (observationRows.size) drawObservations(); emphasizedTarget = null;
+    spareTicks = activeTicks; spareTicks?.remove(); activeTicks = ticksLayer;
+    spareEnds = activeEnds; spareEnds?.remove(); activeEnds = endsLayer;
+    spareEvents = activeEvents; spareEvents?.remove(); activeEvents = eventLayer;
     if (previousHover && !chartDrag && !gesture) {
       // 방금 만든 SVG의 레이아웃을 강제하지 않도록 그리기 시작 때 읽어 둔 상자로 계산하고, 강조는 첫 페인트 전에 동기 복원해 재페이드 깜빡임을 막는다.
       const px = (previousHover.x - chartBox.left) * width / chartBox.width, py = (previousHover.y - chartBox.top) * height / Math.max(chartBox.height, 1);
@@ -826,7 +1116,9 @@
       setRange(range.map(t => t - offset), false);
     } else {
       const distance = Math.hypot(e.clientX - center.x, e.clientY - center.y);
-      const span = Math.exp(Math.max(Math.log(minSpan), Math.min(Math.log(maxSpan), Math.log(range[1] - range[0]) + (radius - distance) * rate)));
+      // A pointer reported in whole CSS pixels can miss the chart center by half a pixel on each axis.
+      const atCenter = radius >= 16 && distance <= Math.SQRT1_2;
+      const span = atCenter ? maxSpan : Math.exp(Math.max(Math.log(minSpan), Math.min(Math.log(maxSpan), Math.log(range[1] - range[0]) + (radius - distance) * rate)));
       chart.dataset.zoom = span > view.domain[1] - view.domain[0] ? 'out' : 'in';
       setRange([anchor - span / 2, anchor + span / 2], false);
     }
@@ -904,29 +1196,55 @@
     const span = view.domain[1] - view.domain[0];
     setRange(view.domain.map(t => t + Math.sign(delta) * span / 10)); e.preventDefault();
   }, {passive: false});
+  const receivePart = globalThis.usageAtlasViewUpdate?.receiver();
   window.addEventListener('message', e => {
-    if (e.data?.type === 'data' && e.data.data && number(e.data.now)) {
-      const changed = historyDays(model.chartHistoryDays) !== historyDays(e.data.chartHistoryDays);
+    if (!e.data) return;
+    if (e.data.type === 'observationPreview') {
+      if (receiveObservations(e.data)) {sync(); providerInfo(); drawObservations();}
+      return;
+    }
+    let incoming = receivePart ? receivePart(e.data) : e.data;
+    if (incoming === null) {api.postMessage({type:'ready', patches:true, compact:true, observations:true, resync:true}); return;}
+    if (!incoming) return;
+    const delta = incoming?.type === 'dataUpdate' && incoming.base !== null;
+    if (incoming?.type === 'dataUpdate') {
+      incoming = globalThis.usageAtlasViewUpdate.apply(model, incoming);
+      if (incoming === model) return;
+      if (!incoming) {api.postMessage({type:'ready', patches:true, compact:true, observations:true, resync:true}); return;}
+    }
+    if (incoming?.type === 'data' && incoming.data && number(incoming.now)) {
+      const changed = historyDays(model.chartHistoryDays) !== historyDays(incoming.chartHistoryDays);
       if (changed) {
         if (chartDrag) finishChartDrag({type: 'pointercancel', pointerId: chartDrag.pointerId});
         if (gesture) {const pointerId = gesture.pointerId; finish({type: 'pointercancel', pointerId}); if (nav.hasPointerCapture(pointerId)) nav.releasePointerCapture(pointerId);}
       }
-      model = e.data;
+      model = incoming;
+      receiveObservations(model.observationPreview);
       if (model.historySelection?.version > (state.historyVersion || 0) && Array.isArray(model.historySelection.range) && model.historySelection.range.length === 2 && model.historySelection.range.every(number) && model.historySelection.range[0] < model.historySelection.range[1]) {
         state.range = [...model.historySelection.range]; state.historyVersion = model.historySelection.version; historyBusy = false; el('history-status').textContent = ''; save();
       }
       if (legacySelection) {state.hiddenProviders = providerVisibility.restore([...new Set(['codex', 'claude', ...Object.keys(model.data)])], legacySelection); legacySelection = null; save();}
       if (['subscription', 'billing'].includes(model.creditBasis) && (!basisPending || model.creditBasis === basisPending)) {state.creditBasis = model.creditBasis; basisPending = null;}
       if (changed) {state.range = null; save();}
-      requestDraw();
+      details?.modelChanged?.(model);
+      if (delta && !changed) drawUpdate(); else requestDraw();
     } else if (e.data?.type === 'historyError') {historyBusy = false; el('history-status').textContent = '불러오지 못함'; el('history-controls').title = e.data.message || '과거 기록을 불러오지 못했습니다.'; requestDraw();}
     else if (e.data?.type === 'creditBasisRejected') {state.creditBasis = e.data.value === 'billing' ? 'billing' : 'subscription'; basisPending = null; save(); requestDraw();}
     else if (e.data?.type === 'resetView') resetRange();
   });
   let lastWidth, lastHeight;
   const resize = new ResizeObserver(entries => {const {width, height} = entries[0].contentRect; if (width !== lastWidth || height !== lastHeight) {lastWidth = width; lastHeight = height; requestDraw();}}); resize.observe(el('chart'));
-  window.addEventListener('pagehide', () => {save(); resize.disconnect(); cancelAnimationFrame(raf);});
-  const ready = () => api.postMessage({type: 'ready', revision: model.revision});
+  const resetFontWidths = () => {axisWidths.clear(); requestDraw();};
+  document.fonts?.addEventListener('loadingdone', resetFontWidths);
+  const fonts = new MutationObserver(() => {
+    const font = `12px ${getComputedStyle(root).fontFamily}`;
+    if (font !== axisFont) {axisWidths.clear(); axisFont = font; requestDraw();}
+  });
+  fonts.observe(document.head, {subtree:true, childList:true, characterData:true});
+  fonts.observe(document.documentElement, {attributes:true, attributeFilter:['class','style']});
+  for (const element of [document.body,root]) fonts.observe(element, {attributes:true, attributeFilter:['class','style']});
+  window.addEventListener('pagehide', () => {rangeBatch = undefined; frameTicket++; save(); document.fonts?.removeEventListener('loadingdone', resetFontWidths); fonts.disconnect(); resize.disconnect(); cancelAnimationFrame(raf);});
+  const ready = () => api.postMessage({type: 'ready', patches:!!globalThis.usageAtlasViewUpdate, compact:true, observations:true, revision: model.revision});
   document.addEventListener('visibilitychange', () => {if (document.hidden) save(); else ready();});
   draw();
   if (state.details) details?.restore?.(state.details);
